@@ -167,6 +167,7 @@ class PlayerIdentityManager:
         reid_similarity_threshold: float = 0.78,
         min_crop_quality: float = 50.0,
         entry_ocr_frames: int = 10,
+        max_ocr_attempts: int = 16,
     ) -> None:
         self.ocr = ocr
         self.embedder = embedder or SigLIPEmbedder()
@@ -178,6 +179,7 @@ class PlayerIdentityManager:
         self.reid_similarity_threshold = float(reid_similarity_threshold)
         self.min_crop_quality = float(min_crop_quality)
         self.entry_ocr_frames = int(entry_ocr_frames)
+        self.max_ocr_attempts = int(max_ocr_attempts)
 
         # Persistent profiles keyed by (normalized_team, jersey_number)
         self.profiles: dict[tuple[str, int], PlayerProfile] = {}
@@ -185,6 +187,8 @@ class PlayerIdentityManager:
         self.tracker_to_profile: dict[int, tuple[str, int]] = {}
         # Frame index when each tracker_id was first observed
         self.tracker_first_frame: dict[int, int] = {}
+        # Count of VLM OCR queries executed per tracker_id
+        self.tracker_ocr_attempts: dict[int, int] = {}
 
     def register_known_vote(
         self,
@@ -291,12 +295,16 @@ class PlayerIdentityManager:
                 if full_crop is not None and (frame_index % 10 == 0):
                     profile.add_embedding(self.embedder.embed(full_crop))
             elif role in ("player", "goalkeeper") and team_key in ("Team A", "Team B"):
-                # Aggressive VLM OCR during entry window or scheduled stride
+                # Aggressive VLM OCR during entry window or scheduled stride (up to max_ocr_attempts)
                 age = frame_index - self.tracker_first_frame[tid]
-                should_ocr = self.ocr is not None and (
-                    age <= self.entry_ocr_frames or self.voter.should_query_vlm(tid, frame_index)
+                attempts = self.tracker_ocr_attempts.get(tid, 0)
+                should_ocr = (
+                    self.ocr is not None
+                    and attempts < self.max_ocr_attempts
+                    and (age <= self.entry_ocr_frames or self.voter.should_query_vlm(tid, frame_index))
                 )
                 if should_ocr and self.ocr is not None:
+                    self.tracker_ocr_attempts[tid] = attempts + 1
                     box = (float(item["x1"]), float(item["y1"]), float(item["x2"]), float(item["y2"]))
                     torso = crop_upper_torso(frame, box)
                     shorts = crop_shorts_region(frame, box)

@@ -36,7 +36,7 @@ def position_groups(path: Path):
         if not required <= set(reader.fieldnames or []):
             raise ValueError("Phase 2 positions.csv is missing required columns")
         last_index = -1
-        for index, rows in groupby(reader, key=lambda r: int(r["frame_index"])):
+        for index, rows in groupby(reader, key=lambda r: int(round(float(r["frame_index"])))):
             if index <= last_index:
                 raise ValueError("Phase 2 positions must be sorted by frame_index")
             last_index = index
@@ -44,21 +44,25 @@ def position_groups(path: Path):
             for row in rows:
                 item = dict(row)
                 for k in ("frame_index", "segment_id", "track_id"):
-                    item[k] = int(row[k])
+                    item[k] = int(round(float(row[k])))
                 for k in ("timestamp_s", "detection_confidence", "team_vote_fraction",
                           "x1", "y1", "x2", "y2", "foot_x_px", "foot_y_px"):
                     item[k] = float(row[k])
-                item["position_valid"] = str(row["position_valid"]).lower() == "true"
-                item["calibration_valid"] = str(row["calibration_valid"]).lower() == "true"
+                item["position_valid"] = str(row["position_valid"]).lower() in ("true", "1")
+                item["calibration_valid"] = str(row["calibration_valid"]).lower() in ("true", "1")
                 item["pitch_x_m"] = float(row["pitch_x_m"]) if row["pitch_x_m"] not in ("", None) else None
                 item["pitch_y_m"] = float(row["pitch_y_m"]) if row["pitch_y_m"] not in ("", None) else None
-                item["anchor_frame"] = int(row["anchor_frame"]) if row["anchor_frame"] not in ("", None) else None
+                item["anchor_frame"] = (
+                    int(round(float(row["anchor_frame"]))) if row["anchor_frame"] not in ("", None) else None
+                )
                 item["flow_inlier_ratio"] = (
                     float(row["flow_inlier_ratio"]) if row["flow_inlier_ratio"] not in ("", None) else None
                 )
                 for opt_k in ("speed_kmh", "distance_step_m", "observed_distance_m"):
                     if opt_k in row:
                         item[opt_k] = float(row[opt_k]) if row[opt_k] not in ("", None) else None
+                if "is_active" in row and row["is_active"] not in ("", None):
+                    item["is_active"] = str(row["is_active"]).lower() in ("true", "1")
                 group.append(item)
             yield index, group
 
@@ -246,6 +250,8 @@ class Phase3Pipeline:
                     writer.write(radar.overlay(annotated, radar_frame))
                     radar_writer.write(radar_frame)
                     frames_done += 1
+                    if frames_done % 200 == 0:
+                        LOG.info("Phase 3 processed %d/%d frames", frames_done, count)
 
             summary_rows = movement.summary()
             pd.DataFrame(

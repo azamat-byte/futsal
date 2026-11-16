@@ -374,6 +374,8 @@ class Phase4Pipeline:
                     )
                     writer.write(radar.overlay(annotated, radar_img))
                     frames_done += 1
+                    if frames_done % 200 == 0:
+                        LOG.info("Phase 4 processed %d/%d frames", frames_done, count)
 
             pd.DataFrame(event_engine.events, columns=EVENT_COLUMNS).to_csv(output / "events.csv", index=False)
             total_controlled = sum(team_possession_counts.values())

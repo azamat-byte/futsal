@@ -22,7 +22,37 @@ LOG = logging.getLogger(__name__)
 DEFAULT_KEYPOINT_MODEL_ID = "s-workspace-bimfr/keypoints-ovj9c-11-rfdetr-keypoint-two-stage-t1"
 DEFAULT_DETECTION_MODEL_ID = "s-workspace-bimfr/new_futsal-2-rfdetr-medium-t1"
 
-# Exact ACTIVE_IDS and LANDMARKS mapping from futsal_live_overlay.py
+# Exact 26-point court schema (configs/court_schema_26.json) for s-workspace-bimfr/keypoints-ovj9c
+COURT_26_POINTS: list[tuple[str, tuple[float, float]]] = [
+    ("far_left_corner", (0.0, 0.0)),
+    ("left_far_goal_post_floor", (0.0, 8.5)),
+    ("left_near_goal_post_floor", (0.0, 11.5)),
+    ("near_left_corner", (0.0, 20.0)),
+    ("halfway_far_touchline", (20.0, 0.0)),
+    ("far_right_corner", (40.0, 0.0)),
+    ("right_far_goal_post_floor", (40.0, 8.5)),
+    ("right_near_goal_post_floor", (40.0, 11.5)),
+    ("near_right_corner", (40.0, 20.0)),
+    ("halfway_near_touchline", (20.0, 20.0)),
+    ("center_circle_halfway_near", (20.0, 13.0)),
+    ("center_circle_right_apex", (23.0, 10.0)),
+    ("center_circle_halfway_far", (20.0, 7.0)),
+    ("center_circle_left_apex", (17.0, 10.0)),
+    ("left_penalty_arc_far_45deg", (4.24, 4.18)),
+    ("left_first_penalty_mark", (6.0, 10.0)),
+    ("left_penalty_arc_near_45deg", (4.24, 15.82)),
+    ("right_first_penalty_mark", (34.0, 10.0)),
+    ("right_penalty_arc_near_45deg", (35.76, 15.82)),
+    ("right_penalty_arc_far_45deg", (35.76, 4.18)),
+    ("left_penalty_arc_far_goal_line", (0.0, 2.42)),
+    ("left_penalty_arc_near_goal_line", (0.0, 17.58)),
+    ("right_penalty_arc_far_goal_line", (40.0, 2.42)),
+    ("right_penalty_arc_near_goal_line", (40.0, 17.58)),
+    ("right_second_penalty_mark", (30.0, 10.0)),
+    ("left_second_penalty_mark", (10.0, 10.0)),
+]
+
+# Legacy 33-point ACTIVE_IDS and LANDMARKS mapping from futsal_live_overlay.py
 ACTIVE_IDS_33 = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 21, 23, 25, 26, 27, 28, 29, 31)
 LANDMARKS_BY_PID: dict[int, tuple[str, tuple[float, float]]] = {
     0: ("far_left_corner", (0.0, 0.0)),
@@ -48,9 +78,6 @@ LANDMARKS_BY_PID: dict[int, tuple[str, tuple[float, float]]] = {
     29: ("right_second_penalty_mark", (30.0, 10.0)),
     31: ("left_second_penalty_mark", (10.0, 10.0)),
 }
-COURT_26_POINTS: list[tuple[str, tuple[float, float]]] = [
-    LANDMARKS_BY_PID.get(pid, (f"kp_{pid}", (20.0, 10.0))) for pid in ACTIVE_IDS_33
-]
 
 
 def extract_keypoint_arrays(prediction: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -73,19 +100,61 @@ class RoboflowKeypointModel:
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str = "",
         model_id: str = DEFAULT_KEYPOINT_MODEL_ID,
         api_url: str = "https://serverless.roboflow.com",
         confidence: float = 0.10,
         keypoint_threshold: float = 0.35,
+        weights_path: str | Path | None = None,
+        device: str | int = "cpu",
     ) -> None:
         self.keypoint_threshold = keypoint_threshold
-        self.client = RoboflowDetector(
-            DetectorConfig(model_id=model_id, api_url=api_url, confidence=confidence),
-            api_key=api_key,
-        )
+        self.device = device
+        self._yolo = None
+        resolved_weights = Path(weights_path) if weights_path else (Path("keypointsbest.pt") if not api_key.strip() and Path("keypointsbest.pt").is_file() else None)
+        if resolved_weights is not None and resolved_weights.is_file():
+            from ultralytics import YOLO
+
+            self._yolo = YOLO(str(resolved_weights))
+            self.client = None
+            self.model_id = str(resolved_weights.name)
+        else:
+            self.client = RoboflowDetector(
+                DetectorConfig(model_id=model_id, api_url=api_url, confidence=confidence),
+                api_key=api_key,
+            )
+            self.model_id = self.client.config.model_id
 
     def infer(self, frame: np.ndarray) -> dict:
+        if self._yolo is not None:
+            h, w = frame.shape[:2]
+            predictions = []
+            # Run letterboxed 1280 first, with stretched 640x640 fallback only if 1280 finds no box
+            for mode in ("letter", "stretch"):
+                inp = cv2.resize(frame, (640, 640), interpolation=cv2.INTER_AREA) if mode == "stretch" else frame
+                sz = 640 if mode == "stretch" else 1280
+                res = self._yolo.predict(inp, imgsz=sz, conf=0.05, device=self.device, half=False, verbose=False)[0]
+                if res.keypoints is None or res.boxes is None or not len(res.boxes):
+                    continue
+                b = int(res.boxes.conf.argmax())
+                xy = res.keypoints.xy[b].cpu().numpy().copy()
+                cf = res.keypoints.conf[b].cpu().numpy() if res.keypoints.conf is not None else np.ones(len(xy))
+                if mode == "stretch":
+                    xy[:, 0] *= w / 640.0
+                    xy[:, 1] *= h / 640.0
+                kps = [
+                    {"x": float(xy[i, 0]), "y": float(xy[i, 1]), "confidence": float(cf[i])}
+                    for i in range(len(xy))
+                ]
+                predictions.append({
+                    "class": "pitch",
+                    "confidence": float(res.boxes.conf[b]),
+                    "keypoints": kps,
+                })
+                if mode == "letter" and int((cf >= self.keypoint_threshold).sum()) >= 5:
+                    break
+            return {"predictions": predictions}
+        assert self.client is not None
         return self.client.infer(frame)
 
     def detect_court_correspondences(
@@ -99,31 +168,49 @@ class RoboflowKeypointModel:
 
         best_matches: list[tuple[str, list[float], list[float], float]] = []
         for pred in predictions:
+            raw_kps = pred.get("keypoints", [])
             xy, conf = extract_keypoint_arrays(pred)
-            if len(xy) == len(ACTIVE_IDS_33):
-                index_map = {pid: i for i, pid in enumerate(ACTIVE_IDS_33)}
+            matches: list[tuple[str, list[float], list[float], float]] = []
+            if len(xy) == len(COURT_26_POINTS):
+                for idx, (name, (mx, my)) in enumerate(COURT_26_POINTS):
+                    if (
+                        np.isfinite(conf[idx])
+                        and conf[idx] >= self.keypoint_threshold
+                        and np.isfinite(xy[idx]).all()
+                        and not np.allclose(xy[idx], 0.0)
+                    ):
+                        matches.append((name, [float(xy[idx, 0]), float(xy[idx, 1])], [float(mx), float(my)], float(conf[idx])))
             elif len(xy) == 33:
-                index_map = {pid: pid for pid in ACTIVE_IDS_33}
-            else:
-                continue
-
-            matches = []
-            for pid, (name, (mx, my)) in LANDMARKS_BY_PID.items():
-                idx = index_map[pid]
-                if (
-                    idx < len(xy)
-                    and np.isfinite(conf[idx])
-                    and conf[idx] >= self.keypoint_threshold
-                    and np.isfinite(xy[idx]).all()
-                    and not np.allclose(xy[idx], 0.0)
-                ):
-                    matches.append((name, [float(xy[idx, 0]), float(xy[idx, 1])], [float(mx), float(my)], float(conf[idx])))
+                for pid, (name, (mx, my)) in LANDMARKS_BY_PID.items():
+                    if (
+                        pid < len(xy)
+                        and np.isfinite(conf[pid])
+                        and conf[pid] >= self.keypoint_threshold
+                        and np.isfinite(xy[pid]).all()
+                        and not np.allclose(xy[pid], 0.0)
+                    ):
+                        matches.append((name, [float(xy[pid, 0]), float(xy[pid, 1])], [float(mx), float(my)], float(conf[pid])))
+            elif isinstance(raw_kps, list) and any("class_id" in kp for kp in raw_kps if isinstance(kp, dict)):
+                for kp in raw_kps:
+                    if not isinstance(kp, dict):
+                        continue
+                    cid = int(kp.get("class_id", -1))
+                    c = float(kp.get("confidence", 0.0))
+                    kx, ky = float(kp.get("x", 0.0)), float(kp.get("y", 0.0))
+                    if (
+                        0 <= cid < len(COURT_26_POINTS)
+                        and np.isfinite([kx, ky, c]).all()
+                        and c >= self.keypoint_threshold
+                        and not np.allclose([kx, ky], 0.0)
+                    ):
+                        name, (mx, my) = COURT_26_POINTS[cid]
+                        matches.append((name, [kx, ky], [float(mx), float(my)], c))
             if len(matches) > len(best_matches):
                 best_matches = matches
         return best_matches
 
     def fit_frame_anchor(self, frame: np.ndarray, frame_index: int, max_error_px: float = 12.0) -> dict | None:
-        """Fit a validated Phase 2 Homography anchor using futsal_live_overlay's meter-RANSAC logic."""
+        """Fit a validated Phase 2 Homography anchor using futsal_live_overlay's meter-RANSAC + pixel-RANSAC logic."""
         matches = self.detect_court_correspondences(frame)
         if len(matches) < 4:
             return None
@@ -134,41 +221,109 @@ class RoboflowKeypointModel:
         if any(np.linalg.matrix_rank(pts - pts.mean(axis=0)) < 2 for pts in (src, dst)):
             return None
 
-        # Fit image -> court with 0.75m RANSAC threshold exactly like futsal_live_overlay.py
-        matrix, inliers = cv2.findHomography(src, dst, cv2.RANSAC, 0.75)
-        if matrix is None or inliers is None or not np.isfinite(matrix).all():
-            return None
-        good = inliers.ravel().astype(bool)
-        if int(good.sum()) < 4 or float(good.mean()) < 0.5 or np.linalg.matrix_rank(matrix) < 3:
-            return None
-
-        # Synthesize 4 exact corner/center fit points + 2 check points from the RANSAC homography
-        # so Phase 2's Calibration.load validator accepts the anchor with ~0px error
-        try:
-            inv_h = np.linalg.inv(matrix)
-        except np.linalg.LinAlgError:
-            return None
-        template_pitch = [[20.0, 0.0], [15.0, 20.0], [25.0, 20.0], [20.0, 7.0], [20.0, 20.0], [20.0, 13.0]]
-        template_names = [
-            "Halfway / far touchline",
-            "Near substitution mark, x=15",
-            "Near substitution mark, x=25",
-            "Circle / halfway, far",
-            "Halfway / near touchline",
-            "Circle / halfway, near",
-        ]
-        pts_arr = np.array(template_pitch, dtype=np.float64).reshape(-1, 1, 2)
-        proj_px = cv2.perspectiveTransform(pts_arr, inv_h).reshape(-1, 2)
-        if not np.isfinite(proj_px).all():
-            return None
         h_img, w_img = frame.shape[:2]
-        # Ensure projected points lie within image bounds; otherwise use actual inlier correspondences
-        if (proj_px[:, 0] >= 0).all() and (proj_px[:, 0] <= w_img).all() and (proj_px[:, 1] >= 0).all() and (proj_px[:, 1] <= h_img).all():
-            fit_img = proj_px[:4].tolist()
-            fit_pitch = template_pitch[:4]
-            chk_img = proj_px[4:].tolist()
-            chk_pitch = template_pitch[4:]
-            names = template_names
+        # 1. Try pixel-space court->image RANSAC first (like court_autolabel.init_homography), then invert
+        inv_h = None
+        good = None
+        H_c2i, inl_c2i = cv2.findHomography(dst, src, cv2.RANSAC, max(8.0, 12.0 * w_img / 960.0))
+        if H_c2i is not None and inl_c2i is not None and np.isfinite(H_c2i).all():
+            g_c2i = inl_c2i.ravel().astype(bool)
+            if int(g_c2i.sum()) >= 5 and np.linalg.matrix_rank(dst[g_c2i] - dst[g_c2i].mean(axis=0)) >= 2:
+                try:
+                    # Refine against white court lines when possible
+                    from futsal.court_autolabel import Refiner
+
+                    ref = Refiner(frame)
+                    refined = ref.refine(H_c2i, src[g_c2i], dst[g_c2i], prior_w=0.25, rounds=2)
+                    if refined is not None:
+                        sc = ref.score(refined[0])
+                        if sc["close"] >= 0.45 and sc["lines"] >= 2:
+                            H_c2i = refined[0]
+                    inv_h = H_c2i
+                    matrix = np.linalg.inv(inv_h)
+                    good = g_c2i
+                except Exception:
+                    inv_h = None
+
+        # 2. Fallback to meter-space image->court RANSAC (0.75m threshold)
+        if inv_h is None:
+            matrix, inliers = cv2.findHomography(src, dst, cv2.RANSAC, 0.75)
+            if matrix is None or inliers is None or not np.isfinite(matrix).all():
+                return None
+            good = inliers.ravel().astype(bool)
+            if int(good.sum()) < 4 or (int(good.sum()) < 5 and float(good.mean()) < 0.45) or np.linalg.matrix_rank(matrix) < 3:
+                return None
+            try:
+                inv_h = np.linalg.inv(matrix)
+            except np.linalg.LinAlgError:
+                return None
+
+        template_candidates = [
+            ("Halfway / far touchline", [20.0, 0.0]),
+            ("Near substitution mark, x=15", [15.0, 20.0]),
+            ("Near substitution mark, x=25", [25.0, 20.0]),
+            ("Circle / halfway, far", [20.0, 7.0]),
+            ("Halfway / near touchline", [20.0, 20.0]),
+            ("Circle / halfway, near", [20.0, 13.0]),
+            *((name, [float(mx), float(my)]) for name, (mx, my) in COURT_26_POINTS),
+        ]
+        seen_pitch: set[tuple[float, float]] = set()
+        unique_templates: list[tuple[str, list[float]]] = []
+        for t_name, t_pt in template_candidates:
+            key = (round(t_pt[0], 2), round(t_pt[1], 2))
+            if key not in seen_pitch:
+                seen_pitch.add(key)
+                unique_templates.append((t_name, t_pt))
+
+        pts_arr = np.array([p for _, p in unique_templates], dtype=np.float64).reshape(-1, 1, 2)
+        proj_px = cv2.perspectiveTransform(pts_arr, inv_h).reshape(-1, 2)
+        valid_tpl = [
+            (unique_templates[i][0], proj_px[i].tolist(), unique_templates[i][1])
+            for i in range(len(unique_templates))
+            if np.isfinite(proj_px[i]).all()
+            and 1.0 <= proj_px[i, 0] <= (w_img - 1.0)
+            and 1.0 <= proj_px[i, 1] <= (h_img - 1.0)
+        ]
+
+        # Select 4 non-collinear fitting points (no 3 collinear) + 2 distinct validation points
+        def _has_collinear_triple(pts_list: list[list[float]], min_area: float = 2.0) -> bool:
+            n_p = len(pts_list)
+            for i in range(n_p):
+                for j in range(i + 1, n_p):
+                    for k in range(j + 1, n_p):
+                        x1, y1 = pts_list[i]
+                        x2, y2 = pts_list[j]
+                        x3, y3 = pts_list[k]
+                        area2 = abs((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1))
+                        if area2 < 2.0 * min_area:
+                            return True
+            return False
+
+        chosen: list[tuple[str, list[float], list[float]]] = []
+        if len(valid_tpl) >= 6:
+            fit_list: list[tuple[str, list[float], list[float]]] = []
+            rem_list: list[tuple[str, list[float], list[float]]] = []
+            for item in valid_tpl:
+                if len(fit_list) < 2:
+                    fit_list.append(item)
+                elif len(fit_list) < 4:
+                    cand_pitch = [c[2] for c in fit_list] + [item[2]]
+                    cand_img = [c[1] for c in fit_list] + [item[1]]
+                    if not _has_collinear_triple(cand_pitch, min_area=3.0) and not _has_collinear_triple(cand_img, min_area=150.0):
+                        fit_list.append(item)
+                    else:
+                        rem_list.append(item)
+                else:
+                    rem_list.append(item)
+            if len(fit_list) == 4 and len(rem_list) >= 2:
+                chosen = fit_list + rem_list[:2]
+
+        if len(chosen) == 6:
+            fit_img = [c[1] for c in chosen[:4]]
+            fit_pitch = [c[2] for c in chosen[:4]]
+            chk_img = [c[1] for c in chosen[4:6]]
+            chk_pitch = [c[2] for c in chosen[4:6]]
+            names = [c[0] for c in chosen]
         else:
             inlier_matches = [matches[i] for i in np.flatnonzero(good)]
             if len(inlier_matches) < 6:
@@ -224,7 +379,7 @@ class RoboflowKeypointModel:
             "pitch_size_m": [40, 20],
             "scale_verified": False,
             "max_error_px": max_error_px,
-            "model_id": self.client.config.model_id,
+            "model_id": self.model_id,
             "anchors": anchors,
         }
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -281,4 +436,5 @@ class RoboflowKeypointModel:
         return feet
 
     def close(self) -> None:
-        self.client.close()
+        if self.client is not None:
+            self.client.close()

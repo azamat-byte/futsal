@@ -73,17 +73,35 @@ def person_detections(detections: sv.Detections, nms_iou: float) -> sv.Detection
 
 
 class RoboflowDetector:
-    """Serverless /model-id API, also supported by current local Inference servers.
+    """Serverless /model-id API or in-process Roboflow `inference` GPU SDK (when installed).
 
-    Sends source-resolution JPEGs with a bearer header (server release >=1.5.0).
-    Retry only transient transport/429/5xx failures. Credentials, response bodies,
-    and request objects are never included in logs or raised exception messages.
+    Automatically uses `inference.get_model(model_id, api_key=...)` on GPU when the
+    `inference` package is installed (e.g. on Google Colab), and falls back to the
+    serverless HTTP API otherwise.
     """
 
-    def __init__(self, config: DetectorConfig, api_key: str) -> None:
+    def __init__(self, config: DetectorConfig, api_key: str, prefer_local_sdk: bool = True) -> None:
         if not api_key.strip():
             raise ValueError("Set ROBOFLOW_API_KEY before running hosted inference")
         self.config = config
+        self._sdk_model = None
+        if prefer_local_sdk and "serverless.roboflow.com" in config.api_url:
+            try:
+                from inference import get_model  # type: ignore[import-not-found]
+
+                short_id = config.model_id.split("/", 1)[-1] if config.model_id.count("/") == 1 else config.model_id
+                # Normalize workspace/slug-version-... -> project/version when needed
+                if short_id.startswith("new_futsal-2"):
+                    short_id = "new_futsal/2"
+                elif short_id.startswith("keypoints-ovj9c-11"):
+                    short_id = "keypoints-ovj9c/11"
+                elif short_id.startswith("futsal-analysis-ucnta-"):
+                    ver = short_id.split("futsal-analysis-ucnta-")[1].split("-")[0]
+                    short_id = f"futsal-analysis-ucnta/{ver}"
+                self._sdk_model = get_model(model_id=short_id, api_key=api_key.strip())
+                LOG.info("Loaded Roboflow model %s directly on GPU via inference SDK", short_id)
+            except Exception:
+                self._sdk_model = None
         self.session = requests.Session()
         self.session.headers.update({
             "Authorization": f"Bearer {api_key.strip()}",
@@ -94,6 +112,19 @@ class RoboflowDetector:
         return parse_predictions(self.infer(frame), frame.shape, self.config)
 
     def infer(self, frame: np.ndarray) -> dict:
+        if self._sdk_model is not None:
+            res = self._sdk_model.infer(
+                frame,
+                confidence=self.config.confidence,
+                iou_threshold=self.config.nms_iou,
+            )
+            item = res[0] if isinstance(res, list) else res
+            if isinstance(item, dict):
+                return item
+            if hasattr(item, "model_dump"):
+                return item.model_dump(by_alias=True)
+            if hasattr(item, "dict"):
+                return item.dict(by_alias=True)
         ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
         if not ok:
             raise ValueError("Could not encode video frame for inference")
@@ -130,3 +161,72 @@ class RoboflowDetector:
 
     def close(self) -> None:
         self.session.close()
+
+
+class LocalYoloDetector:
+    """Local Ultralytics YOLO detector adapter implementing Phase 1's Detector protocol."""
+
+    def __init__(
+        self,
+        weights_path: str | object = "best.pt",
+        config: DetectorConfig | None = None,
+        device: str | int = 0,
+        imgsz: int = 960,
+    ) -> None:
+        from pathlib import Path
+        from ultralytics import YOLO
+
+        path = Path(weights_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Local detector weights not found: {path}")
+        self.config = config or DetectorConfig()
+        self.model = YOLO(str(path))
+        self.device = device
+        self.imgsz = imgsz
+        self._last_frame_id: int | None = None
+        self._last_detections: sv.Detections | None = None
+
+    def infer(self, frame: np.ndarray) -> dict:
+        res = self.model.predict(
+            frame,
+            imgsz=self.imgsz,
+            conf=min(0.08, self.config.confidence),
+            iou=self.config.nms_iou,
+            device=self.device,
+            half=False,
+            verbose=False,
+        )[0]
+        predictions = []
+        if res.boxes is not None and len(res.boxes):
+            xyxy = res.boxes.xyxy.cpu().numpy()
+            confs = res.boxes.conf.cpu().numpy()
+            cls_ids = res.boxes.cls.cpu().numpy().astype(int)
+            for box, conf, cid in zip(xyxy, confs, cls_ids):
+                raw_name = str(res.names.get(int(cid), "player")).strip().lower()
+                if "player" in raw_name:
+                    mapped_name = "player"
+                elif "goalkeeper" in raw_name or "gk" in raw_name:
+                    mapped_name = "goalkeeper"
+                elif "ref" in raw_name:
+                    mapped_name = "referee"
+                elif "ball" in raw_name:
+                    mapped_name = "ball"
+                else:
+                    mapped_name = raw_name
+                x1, y1, x2, y2 = map(float, box)
+                predictions.append({
+                    "x": 0.5 * (x1 + x2),
+                    "y": 0.5 * (y1 + y2),
+                    "width": max(1.0, x2 - x1),
+                    "height": max(1.0, y2 - y1),
+                    "confidence": float(conf),
+                    "class": mapped_name,
+                    "class_id": int(cid),
+                })
+        return {"predictions": predictions}
+
+    def detect(self, frame: np.ndarray) -> sv.Detections:
+        return parse_predictions(self.infer(frame), frame.shape, self.config)
+
+    def close(self) -> None:
+        pass

@@ -29,6 +29,8 @@ def main(argv=None):
     auto.add_argument("--max-frames", type=int, default=500)
     auto.add_argument("--stride", type=int, default=30)
     auto.add_argument("--keypoint-threshold", type=float, default=0.35)
+    auto.add_argument("--weights", type=Path, help="Optional local court keypoint weights (e.g. keypointsbest.pt)")
+    auto.add_argument("--device", default="0", help="Device for local YOLO keypoint inference (default: 0)")
     render = commands.add_parser("render", help="Reuse a completed Phase 1 run; no API key needed")
     render.add_argument("--phase1-run", type=Path, required=True)
     render.add_argument("--calibration", type=Path, required=True)
@@ -39,6 +41,9 @@ def main(argv=None):
     render.add_argument("--max-anchor-age", type=float, default=2.0,
                         help="Maximum seconds of optical-flow propagation from an anchor (default: 2)")
     args = parser.parse_args(argv)
+    from dotenv import load_dotenv
+
+    load_dotenv()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         if args.command == "calibrate":
@@ -51,6 +56,8 @@ def main(argv=None):
                 api_key=os.environ.get("ROBOFLOW_API_KEY", ""),
                 model_id=args.model_id,
                 keypoint_threshold=args.keypoint_threshold,
+                weights_path=args.weights,
+                device=args.device,
             )
             try:
                 output = kp_model.auto_calibrate_video(

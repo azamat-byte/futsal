@@ -1,7 +1,7 @@
 import numpy as np
 import supervision as sv
 
-from player_id_ocr import (
+from futsal.player_id_ocr import (
     DEFAULT_ROSTER_MAP,
     PlayerIdentityEllipseAnnotator,
     STRICT_VLM_PROMPT,

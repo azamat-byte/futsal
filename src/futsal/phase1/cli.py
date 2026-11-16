@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 
 from .config import Phase1Config
-from .detection import RoboflowDetector
+from .detection import LocalYoloDetector, RoboflowDetector
 from .pipeline import Phase1Pipeline
 
 
@@ -21,12 +21,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-frames", type=int, help="Process at most this many consecutive source frames")
     parser.add_argument("--calibration-start", type=int, help="Separate calibration segment, absolute source frame")
     parser.add_argument("--cut-frame", action="append", type=int, default=[], help="Manual cut boundary; repeatable")
+    parser.add_argument("--detector-weights", type=Path, help="Optional local YOLO weights (e.g. best.pt)")
+    parser.add_argument("--device", default="0", help="Device for local YOLO inference (default: 0)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    from dotenv import load_dotenv
+
+    load_dotenv()
     detector = None
     try:
         config = Phase1Config.load(args.config)
-        detector = RoboflowDetector(config.detector, os.environ.get("ROBOFLOW_API_KEY", ""))
+        api_key = os.environ.get("ROBOFLOW_API_KEY", "").strip()
+        if args.detector_weights is not None:
+            detector = LocalYoloDetector(args.detector_weights, config=config.detector, device=args.device)
+        elif not api_key and Path("best.pt").is_file():
+            detector = LocalYoloDetector(Path("best.pt"), config=config.detector, device=args.device)
+        else:
+            detector = RoboflowDetector(config.detector, api_key)
         output = Phase1Pipeline(detector, config).run(
             args.video, args.output, args.start_frame, args.max_frames,
             args.calibration_start, tuple(args.cut_frame),

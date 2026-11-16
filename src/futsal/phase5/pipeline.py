@@ -285,6 +285,8 @@ class Phase5Pipeline:
                     )
                     writer.write(scene)
                     frames_done += 1
+                    if frames_done % 200 == 0:
+                        LOG.info("Phase 5 rendered %d/%d frames", frames_done, count)
 
             h264_ok = mux_h264_with_audio(raw_video_path, video, final_video_path, start, frames_done, info.fps)
             if raw_video_path.exists() and final_video_path.exists():
