@@ -119,7 +119,8 @@ def test_sqlite_telemetry_streamer_groups_by_persistent_jersey_number(tmp_path: 
         assert row["team"] == "Team A"
         assert row["jersey_number"] == 10
         assert row["player_name"] == "Pito"
-        assert row["tracker_ids"] == "10"
+        assert row["stitched_tracks_count"] == 2
+        assert set(str(row["tracker_ids"]).split(",")) == {"3", "11"}
         assert row["total_distance_m"] == 10.0
         assert row["top_sprint_speed_kmh"] == 34.2
         assert row["possession_frames"] == 1

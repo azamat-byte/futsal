@@ -60,6 +60,26 @@ class AnklePoseEstimator:
         return feet
 
 
+class FootAnchorEstimator:
+    """Fast, zero-inference foot anchor estimator using player box bottom-centers.
+
+    Used by default when no dedicated human-pose checkpoint is supplied, avoiding
+    redundant model inference while giving Phase 4 accurate floor-contact anchors.
+    """
+
+    def estimate(self, frame, tracks):
+        if not len(tracks):
+            return {}
+        h, w = frame.shape[:2]
+        feet = {}
+        for i in range(len(tracks)):
+            x1, y1, x2, y2 = map(float, tracks.xyxy[i])
+            cx = 0.5 * (x1 + x2)
+            if 0.0 <= cx <= w and 0.0 <= y2 <= h:
+                feet[int(tracks.tracker_id[i])] = [[cx, y2]]
+        return feet
+
+
 class NoPoseEstimator:
     def estimate(self, frame, tracks):
         return {}

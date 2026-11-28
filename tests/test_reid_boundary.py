@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from futsal.match.spatial import MovementEngine, SpatialEngine
+from futsal.player_id_ocr import DEFAULT_ROSTER_MAP
 from futsal.reid_boundary import (
     InPlayBoundaryFilter,
     PlayerIdentityManager,
@@ -15,7 +16,7 @@ from futsal.reid_boundary import (
 
 def test_player_identity_manager_stitches_broken_track_via_ocr() -> None:
     """When #10 Pito subs out (track 3) and later subs back in (track 11), both stitch to Team A:#10."""
-    manager = PlayerIdentityManager()
+    manager = PlayerIdentityManager(roster_map=DEFAULT_ROSTER_MAP)
     dummy_crop = np.full((128, 64, 3), (40, 220, 240), dtype=np.uint8)
 
     # Track 3 enters at frame 0 and gets 2 votes for #10
@@ -38,7 +39,7 @@ def test_player_identity_manager_siglip_memory_bank_reid() -> None:
     """When a subbed-out player returns with an un-OCR'd track, SigLIP cosine similarity restores their profile."""
     # Custom deterministic embedding function based on mean BGR color
     embedder = SigLIPEmbedder(embed_fn=lambda crop: crop.mean(axis=(0, 1)).astype(np.float32))
-    manager = PlayerIdentityManager(embedder=embedder, reid_similarity_threshold=0.95)
+    manager = PlayerIdentityManager(embedder=embedder, roster_map=DEFAULT_ROSTER_MAP, reid_similarity_threshold=0.95)
 
     pito_crop = np.full((80, 40, 3), (20, 200, 250), dtype=np.uint8)
     manager.register_known_vote(3, "team_a", 10, frame_index=0, crop_bgr=pito_crop)

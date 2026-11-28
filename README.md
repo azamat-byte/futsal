@@ -1,109 +1,62 @@
-# Futsal AI Tactical Analysis — Futsal Lab
+# Futsal AI Tactical Analysis
 
-New modular RF-DETR starter: [Phase 1 setup and code guide](docs/phase1.md),
-[five-phase architecture](docs/phase1_architecture.md). Run it separately with
-`python -m futsal.phase1`; it uses your Roboflow RF-DETR model and Supervision ByteTrack.
+A unified, GPU-ready futsal tactical analysis pipeline powered by your fine-tuned **Roboflow RF-DETR** models and **Google Colab**:
 
-[Phase 2 calibration and radar](docs/phase2.md) reuses a completed Phase 1 run:
-`python -m futsal.phase2 calibrate` then `python -m futsal.phase2 render`.
+- **Player / Goalkeeper / Referee / Ball Detection**: `s-workspace-bimfr/new_futsal-2-rfdetr-medium-t1`
+- **26-Point Futsal Court Keypoints**: `s-workspace-bimfr/keypoints-ovj9c-11-rfdetr-keypoint-two-stage-t1`
 
-A working research pipeline built around **your supplied best.pt**. No detector was trained or replaced, and no dataset was rebuilt. Accuracy is not yet established for production use.
+## Quick Start (Google Colab — Recommended)
 
-For improved motion handling, the dashboard now defaults to 20 samples/second and BoT-SORT.
-Keep **Use motion-aware tracking settings** enabled. Optional **Extra ball search** uses your
-same detector on overlapping crops. [Optimization settings and evidence](docs/optimization.md)
-explain the tradeoffs and the uploaded clip's remaining detection limitation.
+1. Open [notebooks/futsal_colab.ipynb](notebooks/futsal_colab.ipynb) in Google Colab.
+2. Select a GPU runtime (`Runtime -> Change runtime type -> T4 GPU`).
+3. Add your `ROBOFLOW_API_KEY` in Colab's left sidebar **Secrets** panel.
+4. Point `INPUT_VIDEO` and `OUTPUT_DIR` to your Google Drive folders and run all cells.
 
-## Open the deliverables
+## What It Produces
 
-- `notebooks/futsal_ai_visual_walkthrough.ipynb`: start here for pictures and explanations. Includes executed real demo outputs, player/ball detections, crop and cluster panels, goalkeeper role errors, tracking videos, court line candidates, reviewed landmarks, homography and radar. Switch from demo to upload/Drive mode for a new match; optional labeled validation reports accuracy without training.
-- `notebooks/futsal_ai_colab.ipynb`: upload to Google Colab and select a T4 GPU. The notebook embeds the full source, supports Drive or direct upload, inspects the checkpoint, and runs each stage behind explicit review gates.
-- `notebooks/futsal_ai_source.zip`: portable source package without weights, videos or the Windows environment.
-- `outputs/01_detection_blue_court/detections.mp4`: your model's detections.
-- `outputs/05_tracking_refined/annotated.mp4`: ByteTrack player IDs.
-- `outputs/06_teams_refined/annotated.mp4`: experimental jersey team colors.
-- `outputs/07_tactical_refined/tactical.mp4`: broadcast with synchronized radar.
-- `outputs/07_tactical_refined/radar.mp4`: standalone tactical radar.
-- `outputs/07_tactical_refined/tracks.csv` and `tracks.json`: source-timestamped observations.
-- [Measured evidence and limitations](docs/milestone_report.md).
-
-Detection/tracking use France–Argentina seconds 600–608. Radar uses Spain–Portugal seconds 120–128 and manually checked floor landmarks. Court dimensions are assumed to be 40×20 m; metric speed/distance and event statistics remain gated.
-
-## Run on Windows
-
-From this project directory:
-
-    .\launch.ps1
-
-Open **http://127.0.0.1:8501**. Alternatively:
-
-    $env:PYTHONUTF8='1'
-    $env:YOLO_AUTOINSTALL='false'
-    .\.venv\Scripts\python.exe -m futsal dashboard
-
-The interface selects root `best.pt` first. It supports video/weights upload, module and color controls, tracking/radar playback, manual calibration, team/role corrections, heatmap inspection and exports. The inference pipeline is independent of Streamlit. Another entry point is `streamlit run app/streamlit_app.py`.
-
-## Run each stage
-
-Inspect the model and render a detection clip:
-
-    .\.venv\Scripts\python.exe -m futsal check-model 'Coupe du monde Futsal 2024 - Le replay intégral de France-Argentine.mp4' outputs/my-detection --model best.pt --start 600 --duration 10 --imgsz 1280 --device 0
-
-Run ByteTrack and LAB team clustering; radar positions remain unavailable without calibration:
-
-    .\.venv\Scripts\python.exe -m futsal process 'Coupe du monde Futsal 2024 - Le replay intégral de France-Argentine.mp4' --config configs/best_t4.yaml --device 0
-
-Reproduce the manually anchored radar for the supplied Spain–Portugal source only:
-
-    .\.venv\Scripts\python.exe -m futsal process 'WILD ENDING! Extra-time of Spain v Portugal _ 2021 #FutsalWC.mp4' --config configs/spain_demo.yaml
-
-Use the actual run path printed by `process`:
-
-    .\.venv\Scripts\python.exe -m futsal quality PATH_TO_RUN
-    .\.venv\Scripts\python.exe -m futsal export PATH_TO_RUN outputs/my-export
-    .\.venv\Scripts\python.exe -m futsal compare-teams 'YOUR_MATCH.mp4' PATH_TO_RUN/detections.jsonl outputs/team-comparison
-    .\.venv\Scripts\python.exe -m pytest -q
-
-Output directories must be new. Switch `tracker` to `botsort` to compare camera-motion compensation. Set `reuse_detections_from` to a compatible completed run to compare downstream settings without repeating inference; source/checkpoint checksums and detector configuration are checked. **Cached-run throughput is not inference speed.** Original full-inference measurements remain in `outputs/02_tracking`, `03_teams` and `04_radar`.
-
-## Model and dependencies
-
-Actual checkpoint: **YOLO12x, 59,123,004 parameters, detect task**. Names are `0: ball`, `1: goalkeeper`, `2: player`, `3: player- ball`. Mapping is derived from the checkpoint. The mixed class is excluded from tactical tracking and is never relabelled as referee. Raw diagnostic outputs retain it. Near-identical people boxes across role labels are suppressed before tracking; ball association stays separate.
-
-The checkpoint reports Ultralytics 8.4.182 training. Local inference worked with **Ultralytics 8.3.240, torch 2.5.1+cu121, Python 3.11, GTX 1650 Ti**. The notebook pins that verified Ultralytics version and keeps Colab's supplied PyTorch/CUDA. Its core functions ran locally; T4/Colab execution was not available to test here. Start at 1280 inference size: 640 missed many players, and sampled black-court broadcasts remain a serious model limitation.
-
-For a new environment, install the appropriate PyTorch wheel first, then `pip install -e .` or `pip install -r requirements.txt`. Notebook dependencies: `pip install -e ".[colab]"`. Optional `pip install -e ".[embeddings]"` enables the implemented SigLIP→UMAP→KMeans comparison (`compare-teams --siglip --device cuda`). This appearance encoder was not downloaded or evaluated locally and does not replace your detector. Supervision is included in the Colab extras; native Ultralytics tracker adapters directly consume your detections.
-
-## Court calibration and honest analytics
-
-OpenCV produces **image-space court-line proposals**, not automatically named futsal landmarks. Use the notebook's point picker or the Calibration page to choose actual visible floor markings. Supply at least four non-degenerate fitting correspondences plus independent validation points. RANSAC thresholds and held-out reprojection errors use pixels. Optical flow propagates the mapping briefly; camera cuts, unsupported motion and expiry invalidate it. Elevated goalposts are not floor landmarks.
-
-The radar uses the same source PTS as the sampled broadcast. A/B are display labels: blue/red, unknown gray, referee yellow when a supported/reviewed role exists, ball orange. Goalkeepers are not assigned by the nearest team centroid. A visible ball may be airborne, so it is not automatically projected to the floor.
-
-Trajectories, heatmaps, movement estimates, visible-team geometry and conservative possession/pass hypotheses exist behind quality gates. They require reviewed live-play segments, reliable identities/calibration and verified scale. Formation training utilities remain untrained. No match events, sporting accuracy or production reliability are asserted. IDF1/HOTA require identity ground truth; other independent references are also missing.
-
-`frame_index` is a **source presentation-timestamp tick**, not an ordinal original frame number. `frames.jsonl` maps sampled `proxy_index` to source PTS and seconds. Output videos are sampled silent H264 proxies. Unknown values remain null in CSV/JSON/Parquet.
-
-## Project organization
-
-The existing package is preserved to retain its review, job and export workflows:
-
-| Responsibility | Modules |
+| Deliverable | Description |
 |---|---|
-| Detection and first milestone | `src/futsal/models.py`, `diagnostics.py` |
-| People and ball tracking | `src/futsal/tracking.py` |
-| Teams and appearance comparisons | `src/futsal/teams.py`, `team_comparison.py` |
-| Court and homography | `src/futsal/court.py`, `geometry.py`, `notebook_ui.py` |
-| Radar and overlays | `src/futsal/radar.py`, `rendering.py` |
-| Analytics/evaluation/export | `src/futsal/analytics.py`, `quality.py`, `evaluation.py`, `tracking_eval.py`, `exports.py` |
-| Processing and jobs | `src/futsal/pipeline.py`, `cli.py`, `jobs.py` |
-| Interface | `dashboard/app.py`, `app/streamlit_app.py` |
-| Colab/configuration/tests | `notebooks/`, `configs/`, `tests/` |
+| `broadcast_tactical.mp4` | H.264 broadcast video with source audio, player ellipses, jersey IDs, ball trail, possession indicator, live HUD, and inset 2D radar |
+| `radar.mp4` | Synchronized standalone H.264 40×20 m 2D tactical radar with Voronoi pitch control, team convex hulls, and ball |
+| `charts/team_heatmaps.png` | Smoothed 2D court occupancy heatmaps for Team A and Team B |
+| `charts/pass_shot_map.png` | Directed pass network & shot map plotted on the FIFA 40×20 m futsal court |
+| `charts/tactical_timeline.png` | Voronoi pitch control % and team convex-hull compactness over match time |
+| `charts/player_physical.png` | Top active players by distance covered, average speed, and top sprint speed |
+| `telemetry.db` | SQLite WAL database (`player_telemetry` & `match_events`) supporting persistent jersey-number aggregation |
+| `match_report.json` | Match-level possession %, pitch control %, distance covered, pass/shot counts, and stitched player summaries |
+| `events.csv`, `player_summary.csv`, `dashboard_tracks.csv`, `tactical_timeline.csv`, `heatmaps.npz` | Full per-frame & aggregated telemetry exports |
 
-The version-5 dataset ZIP has 192 training, 29 validation and 19 test images. Its labels match the model. These splits alone do not establish match independence. Earlier dataset versions and review history remain intact.
+## Run from CLI (Local Python / GPU)
 
-## References and licenses
+Install the package:
 
-Adapted after inspecting the [Roboflow Sports source](https://github.com/roboflow/sports), [original notebook](https://colab.research.google.com/github/roboflow-ai/notebooks/blob/main/notebooks/football-ai.ipynb) and sampled key sections of the provided tutorial. See [reference audit](docs/reference_audit.md). Tracking follows [Ultralytics interfaces](https://docs.ultralytics.com/modes/track/). The futsal penalty template uses the 3.16 m join in the [laws published by the Japan Football Association](https://www.jfa.jp/laws/futsal/2025_26/).
+```bash
+pip install -e .
+# On GPU / Colab (adds Roboflow GPU Inference SDK + SmolVLM OCR + SigLIP Re-ID):
+pip install -e ".[colab]"
+```
 
-Ultralytics is AGPL-3.0; Roboflow Sports source is MIT. Model/dataset terms are separate. The supplied dataset declares CC BY 4.0. See `THIRD_PARTY_NOTICES.md` before redistribution.
+Set `ROBOFLOW_API_KEY` in your environment or `.env`, then run the unified pipeline:
+
+```bash
+python -m futsal --video match.mp4 --output runs/match_01 --max-frames 3600 --stride-keypoints 15
+```
+
+Or run individual stages via `python -m futsal.phase1`, `futsal.phase2`, `futsal.phase3`, `futsal.phase4`, `futsal.phase5`.
+
+## Pipeline Architecture
+
+| Stage | Module | Role |
+|---|---|---|
+| Phase 1 | `src/futsal/phase1/` | Single-pass RF-DETR person + ball detection (`tracks.csv` + cached `balls.csv`), ByteTrack, court-agnostic jersey color clustering |
+| Phase 2 | `src/futsal/roboflow_keypoints.py`, `src/futsal/phase2/` | Cut-aware 26-keypoint automatic homography calibration, white-line refinement, optical-flow bridging, 40×20 m projection |
+| Phase 3 | `src/futsal/phase3/`, `src/futsal/match/spatial.py` | Median-smoothed player speed/distance (physically bounded to futsal sprints), Voronoi pitch control, team convex hulls |
+| Phase 4 | `src/futsal/phase4/`, `src/futsal/match/events.py` | Zero-re-inference cached ball selection with short-gap interpolation, foot-anchor possession engine, pass & shot event detection |
+| Phase 6 | `src/futsal/player_id_ocr.py`, `src/futsal/reid_boundary.py` | SmolVLM jersey number OCR, SigLIP visual Re-ID stitching across cuts/substitutions, FIFA touchline/bench boundary filtering |
+| Phase 5 | `src/futsal/phase5/`, `src/futsal/telemetry_sqlite.py`, `src/futsal/visuals.py` | Broadcast + standalone radar H.264 compositing, SQLite WAL telemetry streaming, shot-to-goal confirmation, and tactical PNG charts |
+
+## Tests
+
+```bash
+pytest -q
+```

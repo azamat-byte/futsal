@@ -123,34 +123,27 @@ class TelemetrySQLiteStreamer:
 
         records = []
         for r in rows:
-            tid = int(r["track_id"])
+            tid = int(r.get("raw_tracker_id") if r.get("raw_tracker_id") not in ("", None) else r["track_id"])
             raw_j = r.get("jersey_number")
             j_num = (
                 int(float(raw_j))
                 if raw_j not in ("", None) and not (isinstance(raw_j, float) and np.isnan(raw_j))
                 else None
             )
-            # Use jersey_number directly as the stitched tracker_id when resolved
-            stitched_tid = j_num if j_num is not None else tid
             px = _opt_float(r.get("pitch_x_m"))
             py = _opt_float(r.get("pitch_y_m"))
             spd = _opt_float(r.get("speed_kmh"))
             step = _opt_float(r.get("distance_step_m"))
-            is_act = 1 if bool(r.get("is_active", True)) else 0
+            is_act = 1 if _opt_bool(r.get("is_active", True), default=True) else 0
             row_owner = _opt_int(r.get("possession_owner_id", owner_id))
-            raw_in_poss = r.get("in_possession", False)
-            in_poss_flag = (
-                bool(raw_in_poss)
-                if not (isinstance(raw_in_poss, float) and np.isnan(raw_in_poss))
-                else False
-            )
+            in_poss_flag = _opt_bool(r.get("in_possession", False), default=False)
             in_poss = in_poss_flag or (row_owner is not None and row_owner == tid)
             records.append(
                 (
                     int(frame_id),
                     float(timestamp_s),
                     int(r.get("segment_id", segment_id)),
-                    stitched_tid,
+                    tid,
                     normalize_team_key(r.get("team")),
                     j_num,
                     r.get("player_name"),
@@ -248,6 +241,24 @@ def _opt_int(val: Any) -> int | None:
     return int(round(f)) if f is not None else None
 
 
+def _opt_bool(val: Any, default: bool = False) -> bool:
+    """Safely parse booleans from Python bools, ints, NaNs, or CSV strings ('True'/'False')."""
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float, np.number)):
+        if isinstance(val, (float, np.floating)) and np.isnan(val):
+            return default
+        return bool(val)
+    text = str(val).strip().lower()
+    if text in ("true", "1", "yes", "y"):
+        return True
+    if text in ("false", "0", "no", "n", "nan", "none"):
+        return False
+    return default
+
+
 def row_default_poss(rows: list[dict[str, Any]]) -> str:
     for r in rows:
         if r.get("possession_state"):
@@ -342,18 +353,23 @@ class ShotEventDetector:
                     dt = timestamp_s - self._prev_ball[0]
                     if 0.0 < dt <= 0.5:
                         dist = float(np.hypot(bx - self._prev_ball[1], by - self._prev_ball[2]))
-                        ball_speed_mps = dist / dt
+                        cand_speed = dist / dt
+                        # Reject homography / detector teleportation glitches (>35 m/s = 126 km/h)
+                        if cand_speed <= 35.0:
+                            ball_speed_mps = cand_speed
                 self._prev_ball = (timestamp_s, bx, by)
 
         # Expire stale shot candidate
         if self._candidate is not None and (timestamp_s - self._candidate.timestamp_s) > self.max_flight_s:
             self._candidate = None
 
-        # 1. Check if active candidate intersects the goal net
+        # 1. Check if active candidate intersects the goal net with real ball motion
+        peak_ball_speed = max(self._candidate.ball_speed_mps, ball_speed_mps) if self._candidate is not None else 0.0
         if (
             self._candidate is not None
             and bx is not None
             and by is not None
+            and peak_ball_speed >= 3.0
             and (timestamp_s - self._last_logged_time_s) >= self.cooldown_s
             and self._is_in_goal_net(bx, by)
         ):

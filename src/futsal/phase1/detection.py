@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import time
 from typing import Protocol
 
@@ -72,6 +73,27 @@ def person_detections(detections: sv.Detections, nms_iou: float) -> sv.Detection
     return people.with_nms(threshold=nms_iou, class_agnostic=True)
 
 
+def ball_detections(detections: sv.Detections, nms_iou: float = 0.5) -> sv.Detections:
+    """Extract ball detections cleanly without interfering with person NMS."""
+    if not len(detections):
+        return sv.Detections.empty()
+    balls = detections[detections.data["role"] == "ball"]
+    return balls.with_nms(threshold=nms_iou, class_agnostic=True) if len(balls) else sv.Detections.empty()
+
+
+def resolve_sdk_model_id(model_id: str) -> str:
+    """Normalize Roboflow serverless model IDs (e.g. workspace/project-2-rfdetr-medium-t1 -> project/2)."""
+    slug = model_id.split("/", 1)[-1] if model_id.count("/") == 1 else model_id
+    # Already project/version (e.g. "new_futsal/2")
+    if re.fullmatch(r"[\w.-]+/\d+", model_id):
+        return model_id
+    # Match Roboflow RF-DETR / serverless slugs like "<project>-<version>-rfdetr-..." or "<project>-<version>-..."
+    match = re.match(r"^([\w-]+?)-(\d+)-(?:rfdetr|yolo|keypoint|detr|model|t\d).*$", slug, flags=re.IGNORECASE)
+    if match:
+        return f"{match.group(1)}/{match.group(2)}"
+    return slug
+
+
 class RoboflowDetector:
     """Serverless /model-id API or in-process Roboflow `inference` GPU SDK (when installed).
 
@@ -88,20 +110,26 @@ class RoboflowDetector:
         if prefer_local_sdk and "serverless.roboflow.com" in config.api_url:
             try:
                 from inference import get_model  # type: ignore[import-not-found]
-
-                short_id = config.model_id.split("/", 1)[-1] if config.model_id.count("/") == 1 else config.model_id
-                # Normalize workspace/slug-version-... -> project/version when needed
-                if short_id.startswith("new_futsal-2"):
-                    short_id = "new_futsal/2"
-                elif short_id.startswith("keypoints-ovj9c-11"):
-                    short_id = "keypoints-ovj9c/11"
-                elif short_id.startswith("futsal-analysis-ucnta-"):
-                    ver = short_id.split("futsal-analysis-ucnta-")[1].split("-")[0]
-                    short_id = f"futsal-analysis-ucnta/{ver}"
-                self._sdk_model = get_model(model_id=short_id, api_key=api_key.strip())
-                LOG.info("Loaded Roboflow model %s directly on GPU via inference SDK", short_id)
-            except Exception:
-                self._sdk_model = None
+            except ImportError:
+                get_model = None
+            if get_model is not None:
+                candidates = [resolve_sdk_model_id(config.model_id)]
+                if config.model_id not in candidates:
+                    candidates.append(config.model_id)
+                last_exc: Exception | None = None
+                for cand_id in candidates:
+                    try:
+                        self._sdk_model = get_model(model_id=cand_id, api_key=api_key.strip())
+                        LOG.info("Loaded Roboflow model %s directly via local inference SDK", cand_id)
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                if self._sdk_model is None and last_exc is not None:
+                    LOG.warning(
+                        "Local Roboflow inference SDK could not load %s (%s); falling back to serverless HTTP API",
+                        config.model_id,
+                        type(last_exc).__name__,
+                    )
         self.session = requests.Session()
         self.session.headers.update({
             "Authorization": f"Bearer {api_key.strip()}",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import ExitStack
 import csv
 import json
 import logging
@@ -15,10 +16,10 @@ import pandas as pd
 import supervision as sv
 
 from futsal.match.events import BallSelector, EventEngine, PossessionEngine
-from futsal.phase1.annotations import COLORS, GROUPS
+from futsal.match.pose import FootAnchorEstimator, NoPoseEstimator
 from futsal.phase1.detection import Detector
 from futsal.phase1.pipeline import write_json
-from futsal.phase1.video import VideoInfo, VideoReader, VideoWriter
+from futsal.phase1.video import VideoReader, VideoWriter
 from futsal.phase2.geometry import project
 from futsal.phase3.pipeline import PHASE3_COLUMNS, SpeedTrackingAnnotator, position_groups
 from futsal.phase3.radar import SpatialRadar
@@ -54,6 +55,88 @@ class PoseEstimator(Protocol):
         ...
 
 
+class CachedBallDetector:
+    """Zero-inference ball detector backed by Phase 1's cached `balls.csv`."""
+
+    def __init__(self, balls_csv: Path) -> None:
+        self.balls_csv = Path(balls_csv)
+        self._by_frame: dict[int, sv.Detections] = {}
+        if self.balls_csv.is_file():
+            df = pd.read_csv(self.balls_csv)
+            if not df.empty and {"frame_index", "confidence", "x1", "y1", "x2", "y2"} <= set(df.columns):
+                for f_idx, grp in df.groupby("frame_index"):
+                    xyxy = grp[["x1", "y1", "x2", "y2"]].to_numpy(dtype=np.float32)
+                    conf = grp["confidence"].to_numpy(dtype=np.float32)
+                    n = len(grp)
+                    self._by_frame[int(f_idx)] = sv.Detections(
+                        xyxy=xyxy,
+                        confidence=conf,
+                        class_id=np.zeros(n, dtype=int),
+                        data={
+                            "class_name": np.repeat("ball", n),
+                            "role": np.repeat("ball", n),
+                        },
+                    )
+
+    def detect_for_frame(self, frame_index: int) -> sv.Detections:
+        return self._by_frame.get(int(frame_index), sv.Detections.empty())
+
+    def detect(self, frame: np.ndarray, frame_index: int | None = None) -> sv.Detections:
+        if frame_index is None:
+            return sv.Detections.empty()
+        return self.detect_for_frame(frame_index)
+
+    def infer(self, frame: np.ndarray) -> dict:
+        return {"predictions": []}
+
+    def close(self) -> None:
+        pass
+
+
+def interpolate_ball_sequence(
+    selected_by_frame: dict[int, dict | None],
+    segment_by_frame: dict[int, int],
+    max_gap_frames: int = 5,
+    max_jump_px: float = 280.0,
+) -> dict[int, dict | None]:
+    """Linearly bridge short ball dropouts within the same camera segment."""
+    if max_gap_frames <= 0 or not selected_by_frame:
+        return selected_by_frame
+    result = dict(selected_by_frame)
+    present = sorted(idx for idx, val in result.items() if val is not None)
+    for a, b in zip(present, present[1:]):
+        gap = b - a - 1
+        if not (1 <= gap <= max_gap_frames):
+            continue
+        if segment_by_frame.get(a) != segment_by_frame.get(b):
+            continue
+        ba, bb = result[a], result[b]
+        assert ba is not None and bb is not None
+        dist = float(np.hypot(bb["x"] - ba["x"], bb["y"] - ba["y"]))
+        if dist > max_jump_px:
+            continue
+        box_a = np.asarray(ba["box"], dtype=float)
+        box_b = np.asarray(bb["box"], dtype=float)
+        for step in range(1, gap + 1):
+            alpha = step / (gap + 1)
+            f_idx = a + step
+            if segment_by_frame.get(f_idx, segment_by_frame.get(a)) != segment_by_frame.get(a):
+                break
+            interp_box = (1.0 - alpha) * box_a + alpha * box_b
+            result[f_idx] = {
+                "x": float((1.0 - alpha) * ba["x"] + alpha * bb["x"]),
+                "y": float((1.0 - alpha) * ba["y"] + alpha * bb["y"]),
+                "confidence": float(0.85 * min(ba["confidence"], bb["confidence"])),
+                "box": interp_box.tolist(),
+                "continuous": True,
+                "interpolated": True,
+            }
+        # Mark the right endpoint continuous too since the gap was bridged
+        if result[b] is not None:
+            result[b] = {**result[b], "continuous": True}
+    return result
+
+
 def load_homography_lookup(phase2_dir: Path) -> dict[int, np.ndarray | None]:
     """Load per-frame 3x3 image_to_pitch matrices from Phase 2 calibration_frames.jsonl."""
     lookup: dict[int, np.ndarray | None] = {}
@@ -73,11 +156,17 @@ def load_homography_lookup(phase2_dir: Path) -> dict[int, np.ndarray | None]:
 class PossessionAnnotator(SpeedTrackingAnnotator):
     """Draws player boxes, ankle keypoints, active possession rings, ball trail, and recent events."""
 
-    def __init__(self, trail_length: int = 20, show_ankles: bool = False) -> None:
+    def __init__(
+        self,
+        trail_length: int = 20,
+        show_ankles: bool = False,
+        team_names: dict[str, str] | None = None,
+    ) -> None:
         super().__init__()
         self.ball_trail: deque[tuple[int, int]] = deque(maxlen=trail_length)
         self.recent_event: tuple[int, str] | None = None
         self.show_ankles = show_ankles
+        self.team_names = {"team_a": "Team A", "team_b": "Team B", **(team_names or {})}
 
     def reset_trail(self) -> None:
         self.ball_trail.clear()
@@ -147,39 +236,49 @@ class PossessionAnnotator(SpeedTrackingAnnotator):
             self.ball_trail.clear()
 
         # 3. Clean Broadcast Possession & Event pill
-        team_names = {"team_a": "Team A", "team_b": "Team B"}
+        team_names = self.team_names
         jersey_lookup = {
             int(r["track_id"]): int(float(r["jersey_number"]))
             for r in rows
             if r.get("jersey_number") not in ("", None) and pd.notna(r.get("jersey_number"))
         }
+        def _fmt_player(track_id: int) -> str:
+            if track_id in jersey_lookup:
+                return f"#{jersey_lookup[track_id]}"
+            return f"ID{track_id}"
+
         if emitted_events:
             ev = emitted_events[-1]
-            src_disp = jersey_lookup.get(int(ev["source_id"]), int(ev["source_id"]))
+            src_disp = _fmt_player(int(ev["source_id"]))
             tm_disp = team_names.get(str(ev["team"]), str(ev["team"]))
-            label = f"{ev['type'].upper()}: #{src_disp}"
+            ev_kind = str(ev["type"]).replace("_candidate", "").replace("_", " ").upper()
+            label = f"{ev_kind}: {src_disp}"
             if ev.get("receiver_id") is not None:
-                rcv_disp = jersey_lookup.get(int(ev["receiver_id"]), int(ev["receiver_id"]))
-                label += f" -> #{rcv_disp}"
+                rcv_disp = _fmt_player(int(ev["receiver_id"]))
+                label += f" -> {rcv_disp}"
             label += f" ({tm_disp})"
             self.recent_event = (frame_index, label)
 
+        sh = scene.shape[0]
         if owner_id is not None:
-            owner_disp = jersey_lookup.get(int(owner_id), int(owner_id))
+            owner_disp = _fmt_player(int(owner_id))
             tm_disp = team_names.get(str(possession.get("team")), str(possession.get("team")))
-            status_text = f"Ball Carrier: #{owner_disp} ({tm_disp})"
-            cv2.rectangle(scene, (12, 8), (280, 36), (24, 30, 34), -1)
-            cv2.rectangle(scene, (12, 8), (280, 36), (0, 255, 180), 1, cv2.LINE_AA)
-            cv2.putText(scene, status_text, (22, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 180), 1, cv2.LINE_AA)
+            status_text = f"Ball Carrier: {owner_disp} ({tm_disp})"
+            y0, y1 = sh - 46, sh - 16
+            cv2.rectangle(scene, (14, y0), (295, y1), (20, 25, 30), -1)
+            cv2.rectangle(scene, (14, y0), (295, y1), (0, 255, 180), 1, cv2.LINE_AA)
+            cv2.putText(scene, status_text, (24, y1 - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 180), 1, cv2.LINE_AA)
 
         if self.recent_event is not None and 0 <= frame_index - self.recent_event[0] <= 45:
-            cv2.rectangle(scene, (12, 40), (280, 68), (20, 75, 115), -1)
+            y0, y1 = sh - 82, sh - 52
+            cv2.rectangle(scene, (14, y0), (295, y1), (20, 75, 115), -1)
+            cv2.rectangle(scene, (14, y0), (295, y1), (255, 225, 110), 1, cv2.LINE_AA)
             cv2.putText(
                 scene,
                 self.recent_event[1],
-                (22, 59),
+                (24, y1 - 9),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.48,
+                0.50,
                 (255, 240, 150),
                 1,
                 cv2.LINE_AA,
@@ -188,17 +287,19 @@ class PossessionAnnotator(SpeedTrackingAnnotator):
 
 
 class Phase4Pipeline:
-    """Combines spatial tracks, ball detections, and ankle pose keypoints to compute possession & events."""
+    """Combines spatial tracks, ball detections, and foot/ankle keypoints to compute possession & events."""
 
     def __init__(
         self,
         detector: Detector,
         pose_estimator: PoseEstimator,
         confirm_s: float = 0.12,
+        max_interp_frames: int = 5,
     ) -> None:
         self.detector = detector
         self.pose_estimator = pose_estimator
         self.confirm_s = confirm_s
+        self.max_interp_frames = max_interp_frames
 
     def run(
         self,
@@ -206,6 +307,7 @@ class Phase4Pipeline:
         output: Path,
         phase3: Path | None = None,
         video_override: Path | None = None,
+        render_video: bool = True,
     ) -> Path:
         manifest = json.loads((phase2 / "run.json").read_text(encoding="utf-8"))
         if manifest.get("status") != "completed":
@@ -225,16 +327,54 @@ class Phase4Pipeline:
 
         homographies = load_homography_lookup(phase2)
         csv_source = (phase3 / "metrics.csv") if (phase3 and (phase3 / "metrics.csv").is_file()) else (phase2 / "positions.csv")
+        rows_by_frame: dict[int, list[dict]] = {}
+        segment_by_frame: dict[int, int] = {}
+        last_seg = 0
         groups = position_groups(csv_source)
-        current_index, current_rows = next(groups, (None, []))
-        while current_index is not None and current_index < start:
-            current_index, current_rows = next(groups, (None, []))
+        try:
+            for idx, frame_rows in groups:
+                if start <= idx < start + count:
+                    rows_by_frame[idx] = frame_rows
+                    if frame_rows:
+                        last_seg = int(frame_rows[0]["segment_id"])
+                    segment_by_frame[idx] = last_seg
+        finally:
+            groups.close()
+
+        # Fill missing frame segment_ids forward so interpolation respects cuts
+        cur_seg = 0
+        for idx in range(start, start + count):
+            if idx in segment_by_frame:
+                cur_seg = segment_by_frame[idx]
+            else:
+                segment_by_frame[idx] = cur_seg
+
+        # Pre-select and bridge short ball gaps when backed by CachedBallDetector (zero re-inference!)
+        preselected_balls: dict[int, dict | None] | None = None
+        if isinstance(self.detector, CachedBallDetector):
+            pre_selector = BallSelector()
+            raw_selected: dict[int, dict | None] = {}
+            prev_seg = None
+            frame_shape = (info.height, info.width, 3)
+            for idx in range(start, start + count):
+                seg = segment_by_frame[idx]
+                if prev_seg is not None and seg != prev_seg:
+                    pre_selector.reset()
+                prev_seg = seg
+                raw_dets = self.detector.detect_for_frame(idx)
+                raw_selected[idx] = pre_selector.select(raw_dets, idx / info.fps, frame_shape)
+            preselected_balls = interpolate_ball_sequence(
+                raw_selected,
+                segment_by_frame,
+                max_gap_frames=self.max_interp_frames,
+                max_jump_px=0.18 * float(np.hypot(info.width, info.height)),
+            )
 
         ball_selector = BallSelector()
         possession_engine = PossessionEngine(confirm_s=self.confirm_s)
         event_engine = EventEngine(length=length, width=width)
-        radar = SpatialRadar(length=length, width=width)
-        annotator = PossessionAnnotator()
+        radar = SpatialRadar(length=length, width=width) if render_video else None
+        annotator = PossessionAnnotator() if render_video else None
 
         run_meta = {
             "phase": 4,
@@ -246,35 +386,45 @@ class Phase4Pipeline:
             "frames_requested": count,
             "fps": info.fps,
             "confirm_s": self.confirm_s,
+            "render_video": render_video,
+            "cached_balls": isinstance(self.detector, CachedBallDetector),
         }
         write_json(output / "run.json", run_meta)
 
         frames_done = 0
         team_possession_counts = {"team_a": 0, "team_b": 0}
         last_segment = None
+        needs_pixels = render_video or not (
+            isinstance(self.detector, CachedBallDetector)
+            and isinstance(self.pose_estimator, (FootAnchorEstimator, NoPoseEstimator))
+        )
 
         try:
-            with (
-                VideoReader(video) as reader,
-                VideoWriter(output / "tactical_events.mp4", info) as writer,
-                (output / "possession_tracks.csv").open("w", newline="", encoding="utf-8") as csv_file,
-                (output / "possession_frames.jsonl").open("w", encoding="utf-8") as frame_log,
-            ):
+            with ExitStack() as stack:
+                csv_file = stack.enter_context((output / "possession_tracks.csv").open("w", newline="", encoding="utf-8"))
+                frame_log = stack.enter_context((output / "possession_frames.jsonl").open("w", encoding="utf-8"))
+                writer = stack.enter_context(VideoWriter(output / "tactical_events.mp4", info)) if render_video else None
+                if needs_pixels:
+                    reader = stack.enter_context(VideoReader(video))
+                    frame_iter = reader.frames(start, count)
+                else:
+                    # Lightweight virtual frame shape stub — avoids decoding 1080p video when unneeded
+                    stub = np.broadcast_to(np.uint8(0), (info.height, info.width, 1))
+                    frame_iter = ((idx, stub) for idx in range(start, start + count))
+
                 csv_writer = csv.DictWriter(csv_file, fieldnames=PHASE4_COLUMNS, extrasaction="ignore")
                 csv_writer.writeheader()
 
-                for index, frame in reader.frames(start, count):
-                    rows = current_rows if current_index == index else []
-                    if rows:
-                        current_index, current_rows = next(groups, (None, []))
-
+                for index, frame in frame_iter:
+                    rows = rows_by_frame.get(index, [])
                     time_s = index / info.fps
-                    segment = rows[0]["segment_id"] if rows else (last_segment or 0)
+                    segment = segment_by_frame.get(index, last_segment or 0)
                     if last_segment is not None and segment != last_segment:
                         ball_selector.reset()
                         possession_engine.reset()
                         event_engine.reset()
-                        annotator.reset_trail()
+                        if annotator is not None:
+                            annotator.reset_trail()
                     last_segment = segment
 
                     boxes = np.array([[r[k] for k in ("x1", "y1", "x2", "y2")] for r in rows]).reshape(-1, 4)
@@ -286,13 +436,16 @@ class Phase4Pipeline:
                         data={"role": np.array([r["role"] for r in rows])},
                     )
 
-                    # 1. Estimate ankle keypoints for tracked players and detect ball (masking player shoes/socks)
+                    # 1. Estimate foot/ankle keypoints and select ball
                     feet = self.pose_estimator.estimate(frame, tracks)
-                    try:
-                        raw_detections = self.detector.detect(frame, rows, feet)
-                    except TypeError:
-                        raw_detections = self.detector.detect(frame)
-                    ball = ball_selector.select(raw_detections, time_s, frame.shape)
+                    if preselected_balls is not None:
+                        ball = preselected_balls.get(index)
+                    else:
+                        try:
+                            raw_detections = self.detector.detect(frame, rows, feet)
+                        except TypeError:
+                            raw_detections = self.detector.detect(frame)
+                        ball = ball_selector.select(raw_detections, time_s, frame.shape)
 
                     # 2. Project ball center to 2D pitch if homography is valid
                     matrix = homographies.get(index)
@@ -361,20 +514,22 @@ class Phase4Pipeline:
                         + "\n"
                     )
 
-                    # 5. Render video frame with radar + ball dot
-                    cal_status = rows[0]["calibration_status"] if rows else ("anchor" if matrix is not None else "no_anchor")
-                    radar_img = radar.render(rows, status=cal_status, units=units)
-                    if ball_pitch is not None:
-                        bp = radar.point(ball_pitch[0], ball_pitch[1])
-                        cv2.circle(radar_img, bp, 5, (0, 215, 255), -1, cv2.LINE_AA)
-                        cv2.circle(radar_img, bp, 6, (15, 15, 15), 1, cv2.LINE_AA)
+                    # 5. Optional video rendering
+                    if writer is not None and radar is not None and annotator is not None:
+                        cal_status = rows[0]["calibration_status"] if rows else ("anchor" if matrix is not None else "no_anchor")
+                        radar_img = radar.render(rows, status=cal_status, units=units)
+                        if ball_pitch is not None:
+                            bp = radar.point(ball_pitch[0], ball_pitch[1])
+                            cv2.circle(radar_img, bp, 5, (0, 215, 255), -1, cv2.LINE_AA)
+                            cv2.circle(radar_img, bp, 6, (15, 15, 15), 1, cv2.LINE_AA)
 
-                    annotated = annotator.annotate_phase4(
-                        frame, tracks, rows, feet, ball, possession, emitted, index, segment
-                    )
-                    writer.write(radar.overlay(annotated, radar_img))
+                        annotated = annotator.annotate_phase4(
+                            frame, tracks, rows, feet, ball, possession, emitted, index, segment
+                        )
+                        writer.write(radar.overlay(annotated, radar_img))
+
                     frames_done += 1
-                    if frames_done % 200 == 0:
+                    if frames_done % 400 == 0:
                         LOG.info("Phase 4 processed %d/%d frames", frames_done, count)
 
             pd.DataFrame(event_engine.events, columns=EVENT_COLUMNS).to_csv(output / "events.csv", index=False)
@@ -399,8 +554,6 @@ class Phase4Pipeline:
             run_meta.update(status="failed", error_type=type(error).__name__)
             write_json(output / "run.json", run_meta)
             raise
-        finally:
-            groups.close()
 
         write_json(output / "run.json", run_meta)
         return output

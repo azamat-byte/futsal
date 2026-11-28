@@ -1,3 +1,4 @@
-from .cli import main
+from futsal.pipeline_runner import main
 
-main()
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -7,7 +7,7 @@ import numpy as np
 
 
 class MovementEngine:
-    def __init__(self, window=5, max_gap_s=.25, max_speed_mps=12):
+    def __init__(self, window=9, max_gap_s=.25, max_speed_mps=10.0):
         self.window, self.max_gap, self.max_speed = window, max_gap_s, max_speed_mps
         self.states, self.totals = {}, {}
 
@@ -34,28 +34,30 @@ class MovementEngine:
         state = self.states.get(identity)
         if state is not None:
             dt = time_s-state['time']
-            if (anchor != state['anchor'] or not 0 < dt <= self.max_gap or
-                    np.linalg.norm(point-state['raw'])/dt > self.max_speed):
+            if not 0 < dt <= self.max_gap or np.linalg.norm(point-state['raw'])/dt > self.max_speed:
                 state = None
         if state is None:
             self.states[identity] = dict(time=time_s, anchor=anchor, raw=point,
-                                         samples=deque([(time_s, point)], maxlen=self.window), filtered=None)
+                                         samples=deque([(time_s, point)], maxlen=self.window),
+                                         speed_hist=deque(maxlen=3), filtered=None)
             return empty
         state['samples'].append((time_s, point))
-        # Position and timestamp use the same rolling mean. Startup windows therefore
-        # do not divide a half-frame movement by a full-frame interval.
-        smoothed = np.mean([p for _, p in state['samples']], axis=0)
-        smooth_time = float(np.mean([t for t, _ in state['samples']]))
+        # Rolling median suppresses single-frame homography/bbox jitter spikes while
+        # remaining exact for smooth constant-velocity motion.
+        smoothed = np.median([p for _, p in state['samples']], axis=0)
+        smooth_time = float(np.median([t for t, _ in state['samples']]))
         previous = state['filtered'] or (state['time'], state['raw'])
         dt = smooth_time-previous[0]
         step = float(np.linalg.norm(smoothed-previous[1]))
-        state.update(time=time_s, raw=point, filtered=(smooth_time, smoothed))
+        state.update(time=time_s, anchor=anchor, raw=point, filtered=(smooth_time, smoothed))
         if dt <= 0 or step/dt > self.max_speed:
             return empty
-        speed = step/dt*3.6
+        inst_speed = step/dt*3.6
+        state['speed_hist'].append(inst_speed)
+        speed = float(np.median(state['speed_hist']))
         total['observed_distance_m'] += step
         total['valid_duration_s'] += dt
-        total['max_speed_kmh'] = max(total['max_speed_kmh'] or 0, speed)
+        total['max_speed_kmh'] = max(total['max_speed_kmh'] or 0.0, speed)
         return dict(speed_kmh=speed, distance_step_m=step, observed_distance_m=total['observed_distance_m'])
 
     def summary(self):

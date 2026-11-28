@@ -20,6 +20,35 @@ class JerseyColorExtractor:
     gray and black shirts are intentionally retained rather than masked away.
     """
 
+    def __init__(self) -> None:
+        self.court_hsv: np.ndarray | None = None
+
+    def set_court_background(self, frames: list[np.ndarray]) -> None:
+        """Estimate dominant court floor HSV color from calibration frames (court-agnostic)."""
+        if not frames:
+            return
+        samples = []
+        for frame in frames[:12]:
+            h, w = frame.shape[:2]
+            roi = frame[int(h * 0.35):int(h * 0.85), int(w * 0.15):int(w * 0.85)]
+            if roi.size == 0:
+                continue
+            small = cv2.resize(roi, (64, 36), interpolation=cv2.INTER_AREA)
+            hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV).reshape(-1, 3)
+            # Focus on chromatic floor pixels (blue, green, red, wood courts); skip white lines/dark crowd
+            chromatic = hsv[(hsv[:, 1] >= 45) & (hsv[:, 2] >= 55)]
+            if len(chromatic) >= 50:
+                samples.append(chromatic)
+        if not samples:
+            return
+        all_px = np.vstack(samples)
+        # Mode hue bin (width 10 in OpenCV 0..179)
+        hbin = (all_px[:, 0].astype(int) // 10) % 18
+        win_bin = int(np.bincount(hbin, minlength=18).argmax())
+        floor_px = all_px[hbin == win_bin]
+        if len(floor_px) >= 100 and len(floor_px) / len(all_px) >= 0.30:
+            self.court_hsv = np.median(floor_px, axis=0).astype(np.float32)
+
     def crop(self, frame: np.ndarray, box: np.ndarray) -> np.ndarray | None:
         box = np.asarray(box, dtype=float)
         if box.shape != (4,) or not np.isfinite(box).all():
@@ -38,6 +67,15 @@ class JerseyColorExtractor:
     def from_crop(self, crop: np.ndarray) -> np.ndarray:
         hsv = cv2.cvtColor(cv2.resize(crop, (32, 32), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2HSV)
         pixels = hsv.reshape(-1, 3).astype(np.float32)
+        if self.court_hsv is not None:
+            ch, cs, cv_ = self.court_hsv
+            dh = np.minimum(np.abs(pixels[:, 0] - ch), 180.0 - np.abs(pixels[:, 0] - ch))
+            is_floor = (dh <= 12.0) & (pixels[:, 1] >= max(35.0, cs * 0.55)) & (np.abs(pixels[:, 2] - cv_) <= 65.0)
+            # Only strip floor leakage if a clear jersey body remains (>=35% non-floor);
+            # keeps blue jerseys on blue courts intact!
+            non_floor = pixels[~is_floor]
+            if len(non_floor) >= int(0.35 * len(pixels)):
+                pixels = non_floor
         hue, saturation, value = pixels.T
         # Wrap red's 0/179 boundary into the same bin. Suppress arbitrary hue in gray pixels.
         hbin = ((hue + 5) // 10).astype(int) % 18

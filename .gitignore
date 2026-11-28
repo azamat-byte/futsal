@@ -23,3 +23,5 @@ keypoint_images_brazil_argentina_1000/
 keypoints.v2i.yolov8/
 Ultralytics/
 *.sqlite*
+*.db
+1112-2min-*/

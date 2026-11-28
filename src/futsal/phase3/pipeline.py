@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import csv
 import json
 import logging
@@ -62,7 +63,21 @@ def position_groups(path: Path):
                     if opt_k in row:
                         item[opt_k] = float(row[opt_k]) if row[opt_k] not in ("", None) else None
                 if "is_active" in row and row["is_active"] not in ("", None):
-                    item["is_active"] = str(row["is_active"]).lower() in ("true", "1")
+                    item["is_active"] = str(row["is_active"]).strip().lower() in ("true", "1")
+                if "in_possession" in row and row["in_possession"] not in ("", None):
+                    item["in_possession"] = str(row["in_possession"]).strip().lower() in ("true", "1")
+                if "jersey_number" in row and row["jersey_number"] not in ("", None):
+                    try:
+                        val = float(row["jersey_number"])
+                        item["jersey_number"] = int(round(val)) if np.isfinite(val) else None
+                    except ValueError:
+                        item["jersey_number"] = None
+                if "raw_tracker_id" in row and row["raw_tracker_id"] not in ("", None):
+                    try:
+                        val = float(row["raw_tracker_id"])
+                        item["raw_tracker_id"] = int(round(val)) if np.isfinite(val) else item["track_id"]
+                    except ValueError:
+                        item["raw_tracker_id"] = item["track_id"]
                 group.append(item)
             yield index, group
 
@@ -98,9 +113,14 @@ class SpeedTrackingAnnotator(TrackingAnnotator):
                 tid = int(row["track_id"])
                 raw_jersey = row.get("jersey_number")
                 if raw_jersey not in ("", None) and pd.notna(raw_jersey):
-                    base = f"#{int(float(raw_jersey))}"
+                    jnum = int(float(raw_jersey))
+                    pname = row.get("player_name")
+                    if pname and pd.notna(pname) and not str(pname).startswith("#"):
+                        base = f"#{jnum} {pname}"
+                    else:
+                        base = f"#{jnum}"
                 else:
-                    base = f"#{tid}"
+                    base = f"ID{tid}"
                 raw_speed = row.get("speed_kmh")
                 speed = float(raw_speed) if raw_speed not in ("", None) and pd.notna(raw_speed) else None
                 show_pace = show_speed_always or (
@@ -133,14 +153,20 @@ class SpeedTrackingAnnotator(TrackingAnnotator):
 class Phase3Pipeline:
     """Computes physical (speed/distance) and tactical (Voronoi/Convex Hull) analytics from a Phase 2 run."""
 
-    def __init__(self, smoothing_window: int = 5, max_gap_s: float = 0.25, max_speed_mps: float = 12.0) -> None:
+    def __init__(self, smoothing_window: int = 9, max_gap_s: float = 0.25, max_speed_mps: float = 10.0) -> None:
         if smoothing_window < 1 or max_gap_s <= 0 or max_speed_mps <= 0:
             raise ValueError("Invalid MovementEngine parameters")
         self.smoothing_window = smoothing_window
         self.max_gap_s = max_gap_s
         self.max_speed_mps = max_speed_mps
 
-    def run(self, phase2: Path, output: Path, video_override: Path | None = None) -> Path:
+    def run(
+        self,
+        phase2: Path,
+        output: Path,
+        video_override: Path | None = None,
+        render_video: bool = True,
+    ) -> Path:
         manifest = json.loads((phase2 / "run.json").read_text(encoding="utf-8"))
         if manifest.get("status") != "completed":
             raise ValueError("Phase 3 requires a completed Phase 2 run")
@@ -162,9 +188,9 @@ class Phase3Pipeline:
             max_speed_mps=self.max_speed_mps,
         )
         spatial = SpatialEngine(length=length, width=width)
-        radar = SpatialRadar(length=length, width=width)
-        radar_info = VideoInfo(*radar.size, info.fps, count)
-        annotator = SpeedTrackingAnnotator()
+        radar = SpatialRadar(length=length, width=width) if render_video else None
+        radar_info = VideoInfo(*radar.size, info.fps, count) if radar is not None else None
+        annotator = SpeedTrackingAnnotator() if render_video else None
 
         run_meta = {
             "phase": 3,
@@ -179,6 +205,7 @@ class Phase3Pipeline:
             "smoothing_window": self.smoothing_window,
             "max_gap_s": self.max_gap_s,
             "max_speed_mps": self.max_speed_mps,
+            "render_video": render_video,
         }
         write_json(output / "run.json", run_meta)
 
@@ -192,17 +219,23 @@ class Phase3Pipeline:
         last_segment = None
 
         try:
-            with (
-                VideoReader(video) as reader,
-                VideoWriter(output / "tactical_spatial.mp4", info) as writer,
-                VideoWriter(output / "radar_spatial.mp4", radar_info) as radar_writer,
-                (output / "metrics.csv").open("w", newline="", encoding="utf-8") as csv_file,
-                (output / "tactical_frames.jsonl").open("w", encoding="utf-8") as tactical_log,
-            ):
+            with ExitStack() as stack:
+                csv_file = stack.enter_context((output / "metrics.csv").open("w", newline="", encoding="utf-8"))
+                tactical_log = stack.enter_context((output / "tactical_frames.jsonl").open("w", encoding="utf-8"))
+                if render_video and radar_info is not None:
+                    reader = stack.enter_context(VideoReader(video))
+                    writer = stack.enter_context(VideoWriter(output / "tactical_spatial.mp4", info))
+                    radar_writer = stack.enter_context(VideoWriter(output / "radar_spatial.mp4", radar_info))
+                    frame_iter = reader.frames(start, count)
+                else:
+                    writer = None
+                    radar_writer = None
+                    frame_iter = ((idx, None) for idx in range(start, start + count))
+
                 csv_writer = csv.DictWriter(csv_file, fieldnames=PHASE3_COLUMNS, extrasaction="ignore")
                 csv_writer.writeheader()
 
-                for index, frame in reader.frames(start, count):
+                for index, frame in frame_iter:
                     rows = current_rows if current_index == index else []
                     if rows:
                         current_index, current_rows = next(groups, (None, []))
@@ -228,29 +261,31 @@ class Phase3Pipeline:
                         json.dumps({"frame_index": index, "timestamp_s": time_s, **tactical}, allow_nan=False) + "\n"
                     )
 
-                    cal_status = enriched[0]["calibration_status"] if enriched else "no_observations"
-                    radar_frame = radar.render_spatial(enriched, tactical, status=cal_status, units=units)
+                    if render_video and writer is not None and radar_writer is not None and radar is not None and annotator is not None and frame is not None:
+                        cal_status = enriched[0]["calibration_status"] if enriched else "no_observations"
+                        radar_frame = radar.render_spatial(enriched, tactical, status=cal_status, units=units)
 
-                    boxes = np.array([[r[k] for k in ("x1", "y1", "x2", "y2")] for r in enriched]).reshape(-1, 4)
-                    detections = sv.Detections(
-                        xyxy=boxes.astype(np.float32) if len(enriched) else np.empty((0, 4), np.float32),
-                        confidence=np.array([r["detection_confidence"] for r in enriched], np.float32),
-                        class_id=np.zeros(len(enriched), int),
-                        tracker_id=np.array([r["track_id"] for r in enriched], int),
-                        data={"role": np.array([r["role"] for r in enriched])},
-                    )
-                    annotated = annotator.annotate_with_metrics(
-                        frame,
-                        detections,
-                        enriched,
-                        index,
-                        segment,
-                        tactical.get("team_a_control_pct"),
-                    )
-                    writer.write(radar.overlay(annotated, radar_frame))
-                    radar_writer.write(radar_frame)
+                        boxes = np.array([[r[k] for k in ("x1", "y1", "x2", "y2")] for r in enriched]).reshape(-1, 4)
+                        detections = sv.Detections(
+                            xyxy=boxes.astype(np.float32) if len(enriched) else np.empty((0, 4), np.float32),
+                            confidence=np.array([r["detection_confidence"] for r in enriched], np.float32),
+                            class_id=np.zeros(len(enriched), int),
+                            tracker_id=np.array([r["track_id"] for r in enriched], int),
+                            data={"role": np.array([r["role"] for r in enriched])},
+                        )
+                        annotated = annotator.annotate_with_metrics(
+                            frame,
+                            detections,
+                            enriched,
+                            index,
+                            segment,
+                            tactical.get("team_a_control_pct"),
+                        )
+                        writer.write(radar.overlay(annotated, radar_frame))
+                        radar_writer.write(radar_frame)
+
                     frames_done += 1
-                    if frames_done % 200 == 0:
+                    if frames_done % 400 == 0:
                         LOG.info("Phase 3 processed %d/%d frames", frames_done, count)
 
             summary_rows = movement.summary()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 
@@ -14,6 +13,7 @@ from futsal.match.pose import match_boxes
 from futsal.phase1.config import DetectorConfig
 from futsal.phase1.detection import RoboflowDetector
 from futsal.phase1.pipeline import write_json
+from futsal.phase1.tracking import SceneCutDetector
 from futsal.phase1.video import VideoReader
 from futsal.phase2.calibration import fingerprint
 from futsal.phase2.geometry import Homography
@@ -355,19 +355,61 @@ class RoboflowKeypointModel:
         output: Path,
         start_frame: int = 0,
         max_frames: int | None = None,
-        stride: int = 30,
+        stride: int = 15,
         max_error_px: float = 8.0,
+        cut_threshold: float = 0.65,
+        retry_step: int = 5,
+        scenes_path: Path | None = None,
     ) -> Path:
-        """Scan video frames using the Roboflow keypoint model and write a Phase 2 calibration JSON."""
+        """Scan video frames using the Roboflow keypoint model and write a Phase 2 calibration JSON.
+
+        Samples every `stride` frames, skips paused non-broadcast shots (when `scenes_path` is provided),
+        immediately re-anchors on broadcast resume / camera cuts, and retries shortly after failed probes.
+        """
+        import json
+
+        stride = max(1, int(stride))
+        retry_step = max(1, min(int(retry_step), stride))
+        scenes: dict[int, dict] = {}
+        if scenes_path is not None and Path(scenes_path).is_file():
+            with Path(scenes_path).open(encoding="utf-8") as sf:
+                for line in sf:
+                    if line.strip():
+                        rec = json.loads(line)
+                        scenes[int(rec["frame_index"])] = rec
+
+        cut_detector = SceneCutDetector(cut_threshold)
         with VideoReader(video) as reader:
             info = reader.info
             assert info is not None
             anchors = []
-            for index, frame in reader.frames(start_frame, limit=max_frames, stride=stride):
+            seen_frames: set[int] = set()
+            next_probe = start_frame
+            was_paused = False
+            for index, frame in reader.frames(start_frame, limit=max_frames, stride=1):
+                scene = scenes.get(index)
+                if scene is not None and not scene.get("is_tactical", True):
+                    was_paused = True
+                    continue
+                is_cut = cut_detector.update(frame)
+                resumed_broadcast = was_paused or bool(scene and scene.get("reinitialized"))
+                was_paused = False
+                if (is_cut or resumed_broadcast) and index > start_frame:
+                    next_probe = min(next_probe, index)
+                is_stride = (index - start_frame) % stride == 0
+                if index < next_probe and not is_stride and not resumed_broadcast:
+                    continue
+                if index in seen_frames:
+                    continue
+                seen_frames.add(index)
                 anchor = self.fit_frame_anchor(frame, index, max_error_px=max_error_px)
                 if anchor is not None:
                     anchors.append(anchor)
+                    next_probe = index + stride
                     LOG.info("Auto-calibrated anchor at frame %d (%d landmarks)", index, len(anchor["landmark_names"]))
+                else:
+                    # Failed probe (e.g. replay/close-up or temporary occlusion): retry soon
+                    next_probe = index + retry_step
 
         if not anchors:
             raise ValueError("No valid court keypoint anchors found; lower threshold or use interactive picker")

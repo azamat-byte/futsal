@@ -1,5 +1,6 @@
 """Reuse Phase 1 observations; no player inference or API credentials are needed."""
 
+from contextlib import ExitStack
 import csv
 import json
 import logging
@@ -22,13 +23,17 @@ EXTRA_COLUMNS = ["pitch_x_m", "pitch_y_m", "position_valid", "position_status", 
                  "calibration_valid", "calibration_status", "anchor_frame", "flow_inlier_ratio"]
 
 
-def stabilize_teams_and_goalkeepers(rows_by_frame: list[tuple[int, list[dict]]]) -> list[tuple[int, list[dict]]]:
+def stabilize_teams_and_goalkeepers(
+    rows_by_frame: list[tuple[int, list[dict]]],
+    frame_width: float | None = None,
+) -> list[tuple[int, list[dict]]]:
     """Lock each player's majority team and cluster goalkeepers to their defending side's team."""
     from collections import Counter
 
     votes: dict[tuple[int, int], Counter] = {}
     gk_xs: dict[tuple[int, int], list[float]] = {}
     team_xs: dict[tuple[int, str], list[float]] = {}
+    max_x = 0.0
 
     for _, group in rows_by_frame:
         for r in group:
@@ -36,38 +41,34 @@ def stabilize_teams_and_goalkeepers(rows_by_frame: list[tuple[int, list[dict]]])
             tid = int(r["track_id"])
             role = r["role"]
             team = r["team"]
+            fx = float(r["foot_x_px"])
+            if fx > max_x:
+                max_x = fx
             if role == "player" and team in {"team_a", "team_b"}:
                 votes.setdefault((seg, tid), Counter())[team] += 1
-                team_xs.setdefault((seg, team), []).append(float(r["foot_x_px"]))
+                team_xs.setdefault((seg, team), []).append(fx)
             elif role == "goalkeeper":
-                gk_xs.setdefault((seg, tid), []).append(float(r["foot_x_px"]))
+                gk_xs.setdefault((seg, tid), []).append(fx)
+
+    midpoint_x = float(frame_width) / 2.0 if frame_width and frame_width > 0 else max(320.0, max_x / 2.0)
 
     locked_team: dict[tuple[int, int], str] = {}
     for key, counter in votes.items():
         total_votes = sum(counter.values())
-        a_votes = counter.get("team_a", 0)
-        b_votes = counter.get("team_b", 0)
-        # On a blue futsal court, yellow jerseys (team_a) only trigger on true Team A players,
-        # whereas hunched-over players can pick up blue court background (team_b).
-        if a_votes >= 15 and a_votes / max(1, total_votes) >= 0.20:
-            locked_team[key] = "team_a"
-        elif b_votes >= 3 and a_votes == 0:
-            locked_team[key] = "team_b"
-        else:
-            winner, count = counter.most_common(1)[0]
-            if count >= 3:
-                locked_team[key] = winner
+        winner, count = counter.most_common(1)[0]
+        if count >= 3 and count / max(1, total_votes) >= 0.55:
+            locked_team[key] = winner
 
     # Assign goalkeepers to whichever team defends their half of the court (left vs right)
     for (seg, tid), xs in gk_xs.items():
         if (seg, tid) in locked_team:
             continue
         mean_gk_x = float(np.mean(xs))
-        mean_a = float(np.mean(team_xs.get((seg, "team_a"), [960.0])))
-        mean_b = float(np.mean(team_xs.get((seg, "team_b"), [960.0])))
+        mean_a = float(np.mean(team_xs.get((seg, "team_a"), [midpoint_x])))
+        mean_b = float(np.mean(team_xs.get((seg, "team_b"), [midpoint_x])))
         left_team = "team_a" if mean_a <= mean_b else "team_b"
         right_team = "team_b" if left_team == "team_a" else "team_a"
-        locked_team[(seg, tid)] = left_team if mean_gk_x < 960.0 else right_team
+        locked_team[(seg, tid)] = left_team if mean_gk_x < midpoint_x else right_team
 
     for _, group in rows_by_frame:
         for r in group:
@@ -78,7 +79,7 @@ def stabilize_teams_and_goalkeepers(rows_by_frame: list[tuple[int, list[dict]]])
     return rows_by_frame
 
 
-def track_groups(path):
+def track_groups(path, frame_width: float | None = None):
     """Read and stabilize Phase 1 observations, locking player teams and clustering goalkeepers."""
     raw_groups = []
     with path.open(newline="", encoding="utf-8") as stream:
@@ -104,12 +105,13 @@ def track_groups(path):
             if len({r["track_id"] for r in group}) != len(group):
                 raise ValueError("Duplicate track identity in a source frame")
             raw_groups.append((index, group))
-    return iter(stabilize_teams_and_goalkeepers(raw_groups))
+    return iter(stabilize_teams_and_goalkeepers(raw_groups, frame_width=frame_width))
 
 
 class Phase2Pipeline:
     def run(self, phase1: Path, calibration_path: Path, output: Path, max_age_s=2.0,
-            video_override: Path | None = None, max_frames: int | None = None, start_frame: int | None = None):
+            video_override: Path | None = None, max_frames: int | None = None, start_frame: int | None = None,
+            render_video: bool = True):
         manifest = json.loads((phase1 / "run.json").read_text(encoding="utf-8"))
         if manifest.get("status") != "completed":
             raise ValueError("Phase 2 requires a completed Phase 1 run")
@@ -146,12 +148,13 @@ class Phase2Pipeline:
                   "source": str(video.resolve()), "source_sha256": calibration.raw["source_sha256"],
                   "start_frame": start, "frames_requested": count, "fps": info.fps,
                   "pitch_size_m": [length, width], "coordinate_units": units,
-                  "max_anchor_age_s": max_age_s, "audio": False}
+                  "max_anchor_age_s": max_age_s, "audio": False, "render_video": render_video}
         write_json(output / "run.json", result)
         write_json(output / "calibration.json", calibration.raw)
         try:
             frames, valid, observations, projected_count = self._render(
-                phase1, video, output, start, count, info, radar_info, camera, radar, units, manifest)
+                phase1, video, output, start, count, info, radar_info, camera, radar, units, manifest,
+                render_video=render_video)
             result.update(status="completed", frames_processed=frames, calibrated_frames=valid,
                           observations=observations, projected_observations=projected_count,
                           calibration_coverage=valid/frames if frames else 0)
@@ -162,22 +165,32 @@ class Phase2Pipeline:
         write_json(output / "run.json", result)
         return output
 
-    def _render(self, phase1, video, output, start, count, info, radar_info, camera, radar, units, manifest):
-        groups = track_groups(phase1 / "tracks.csv")
+    def _render(self, phase1, video, output, start, count, info, radar_info, camera, radar, units, manifest,
+                render_video: bool = True):
+        groups = track_groups(phase1 / "tracks.csv", frame_width=info.width)
         current_index, current_rows = next(groups, (None, []))
         while current_index is not None and current_index < start:
             current_index, current_rows = next(groups, (None, []))
-        annotator = TrackingAnnotator()
+        annotator = TrackingAnnotator() if render_video else None
         cut = SceneCutDetector(manifest["config"]["tracking"].get("cut_threshold", .65))
         manual_cuts = set(manifest.get("manual_cut_frames", []))
+        scenes_by_frame: dict[int, dict] = {}
+        scenes_file = phase1 / "scenes.jsonl"
+        if scenes_file.is_file():
+            with scenes_file.open(encoding="utf-8") as sf:
+                for line in sf:
+                    if line.strip():
+                        rec = json.loads(line)
+                        scenes_by_frame[int(rec["frame_index"])] = rec
         last_segment = None
         frames = valid = observations = projected_count = 0
         try:
-            with (VideoReader(video) as reader,
-                  VideoWriter(output / "tactical.mp4", info) as writer,
-                  VideoWriter(output / "radar.mp4", radar_info) as radar_writer,
-                  (output / "positions.csv").open("w", newline="", encoding="utf-8") as csv_file,
-                  (output / "calibration_frames.jsonl").open("w", encoding="utf-8") as audit):
+            with ExitStack() as stack:
+                reader = stack.enter_context(VideoReader(video))
+                writer = stack.enter_context(VideoWriter(output / "tactical.mp4", info)) if render_video else None
+                radar_writer = stack.enter_context(VideoWriter(output / "radar.mp4", radar_info)) if render_video else None
+                csv_file = stack.enter_context((output / "positions.csv").open("w", newline="", encoding="utf-8"))
+                audit = stack.enter_context((output / "calibration_frames.jsonl").open("w", encoding="utf-8"))
                 csv_writer = csv.DictWriter(csv_file, fieldnames=TRACK_COLUMNS + EXTRA_COLUMNS, extrasaction="ignore")
                 csv_writer.writeheader()
                 for index, frame in reader.frames(start, count):
@@ -186,17 +199,29 @@ class Phase2Pipeline:
                     rows = current_rows if current_index == index else []
                     if rows:
                         current_index, current_rows = next(groups, (None, []))
+                    scene = scenes_by_frame.get(index)
+                    is_paused = scene is not None and not scene.get("is_tactical", True)
                     segments = {r["segment_id"] for r in rows}
                     if len(segments) > 1:
                         raise ValueError("Multiple Phase 1 segments in the same frame")
                     segment = next(iter(segments), last_segment)
-                    changed = cut.update(frame) or index in manual_cuts
+                    changed = cut.update(frame) or index in manual_cuts or is_paused or bool(scene and scene.get("reinitialized"))
                     if last_segment is not None and segment != last_segment:
                         changed = True
                     if segment is not None:
                         last_segment = segment
                     boxes = np.array([[r[k] for k in ("x1", "y1", "x2", "y2")] for r in rows]).reshape(-1, 4)
-                    matrix, state = camera.update(frame, index, boxes, cut=changed)
+                    if is_paused:
+                        camera.update(frame, index, boxes, cut=True)
+                        matrix = None
+                        state = {
+                            "calibration_valid": False,
+                            "calibration_status": "non_broadcast_paused",
+                            "anchor_frame": None,
+                            "flow_inlier_ratio": None,
+                        }
+                    else:
+                        matrix, state = camera.update(frame, index, boxes, cut=changed)
                     enriched = []
                     for row in rows:
                         if abs(row["timestamp_s"] - index/info.fps) > .001:
@@ -220,25 +245,27 @@ class Phase2Pipeline:
                     audit.write(json.dumps({"frame_index": index, **state,
                                             "image_to_pitch": matrix.tolist() if matrix is not None else None},
                                            allow_nan=False) + "\n")
-                    view = radar.render(enriched, state["calibration_status"], units)
-                    detections = sv.Detections(
-                        xyxy=boxes.astype(np.float32), confidence=np.array([r["detection_confidence"] for r in rows]),
-                        class_id=np.zeros(len(rows), int), tracker_id=np.array([r["track_id"] for r in rows], int),
-                        data={"role": np.array([r["role"] for r in rows])},
-                    )
-                    annotated = annotator.annotate(frame, detections, [r["team"] for r in rows], index, segment or 0)
-                    writer.write(radar.overlay(annotated, view))
-                    radar_writer.write(view)
+                    if render_video and writer is not None and radar_writer is not None and annotator is not None:
+                        view = radar.render(enriched, state["calibration_status"], units)
+                        detections = sv.Detections(
+                            xyxy=boxes.astype(np.float32), confidence=np.array([r["detection_confidence"] for r in rows]),
+                            class_id=np.zeros(len(rows), int), tracker_id=np.array([r["track_id"] for r in rows], int),
+                            data={"role": np.array([r["role"] for r in rows])},
+                        )
+                        annotated = annotator.annotate(frame, detections, [r["team"] for r in rows], index, segment or 0)
+                        writer.write(radar.overlay(annotated, view))
+                        radar_writer.write(view)
                     valid += int(matrix is not None)
                     frames += 1
-                    if frames % 100 == 0:
-                        LOG.info("Rendered %d frames; calibrated %d", frames, valid)
+                    if frames % 200 == 0:
+                        LOG.info("Phase 2 processed %d frames; calibrated %d", frames, valid)
             if frames != count:
                 raise OSError("Source ended before the Phase 1 frame range")
-            for name in ("tactical.mp4", "radar.mp4"):
-                with VideoReader(output / name) as check:
-                    if check.info.frame_count != count or not next(check.frames(limit=1), None):
-                        raise OSError(f"Video verification failed: {name}")
+            if render_video:
+                for name in ("tactical.mp4", "radar.mp4"):
+                    with VideoReader(output / name) as check:
+                        if check.info.frame_count != count or not next(check.frames(limit=1), None):
+                            raise OSError(f"Video verification failed: {name}")
         finally:
             if hasattr(groups, "close"):
                 groups.close()

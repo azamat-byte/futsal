@@ -93,53 +93,80 @@ class EventEngine:
 
     def update(self, time_s, segment_id, possession, ball_pitch, continuous, anchor):
         emitted = []
+        if self.flight is not None and time_s - self.flight['launch_time'] > 3.0:
+            self.flight = None
+        if self.last_owner is not None and time_s - self.last_owner['time'] > 3.0:
+            self.last_owner = None
+
         if ball_pitch is None or not continuous:
-            self.reset()
+            # Break velocity differentiation across missing ball frames, but keep flight/last_owner
+            # alive across brief blur drops and smooth calibration anchor refreshes.
+            self.last_ball = None
+            self.velocity = None
+
         velocity = None
         if ball_pitch is not None:
             point = np.asarray(ball_pitch, float)
             if self.last_ball is not None:
-                old_time, old_point, old_anchor = self.last_ball
-                dt = time_s-old_time
-                if 0 < dt <= .2 and anchor == old_anchor:
-                    velocity = (point-old_point)/dt
-                    if np.linalg.norm(velocity) > 45:
-                        self.reset()
-                        velocity = None
+                old_time, old_point, _old_anchor = self.last_ball
+                dt = time_s - old_time
+                if 0 < dt <= 0.25:
+                    cand_vel = (point - old_point) / dt
+                    if np.linalg.norm(cand_vel) <= 38.0:
+                        velocity = cand_vel
+                    else:
+                        self.last_ball = None
+                        self.velocity = None
                 else:
-                    self.reset()
+                    self.last_ball = None
+                    self.velocity = None
             if velocity is not None and self.last_owner is not None and self.velocity is not None:
                 speed = float(np.linalg.norm(velocity))
-                change = float(np.linalg.norm(velocity-self.velocity))
-                if (self.flight is None and time_s-self.last_owner['time'] <= .4 and speed >= 2.5 and change >= 1.5):
+                change = float(np.linalg.norm(velocity - self.velocity))
+                if self.flight is None and time_s - self.last_owner['time'] <= 0.5 and speed >= 2.5 and change >= 1.5:
                     self.flight = {**self.last_owner, 'launch_time': time_s, 'origin': point.copy(), 'shot': False}
             if self.flight is not None:
-                if time_s-self.flight['launch_time'] > 3:
+                if time_s - self.flight['launch_time'] > 3.0:
                     self.flight = None
                 elif velocity is not None and not self.flight['shot'] and abs(velocity[0]) > 2.5:
-                    goal_x = self.length if velocity[0] > 0 else 0
-                    eta = (goal_x-point[0])/velocity[0]
-                    goal_y = point[1]+eta*velocity[1]
-                    if 0 < eta < .8 and abs(goal_x-point[0]) < 15 and abs(goal_y-self.width/2) <= 1.5:
+                    goal_x = self.length if velocity[0] > 0 else 0.0
+                    eta = (goal_x - point[0]) / velocity[0]
+                    goal_y = point[1] + eta * velocity[1]
+                    if 0 < eta < 0.8 and abs(goal_x - point[0]) < 15.0 and abs(goal_y - self.width / 2.0) <= 1.6:
                         emitted.append(dict(type='shot_candidate', time_s=time_s, segment_id=segment_id,
                                             source_id=self.flight['owner_id'], receiver_id=None,
                                             team=self.flight['team'], evidence='post_control_acceleration_toward_goal'))
                         self.flight['shot'] = True
             self.last_ball = time_s, point, anchor
             self.velocity = velocity
+
         if possession['state'] == 'controlled':
             if (self.flight is not None and possession['owner_id'] != self.flight['owner_id'] and
                     possession['team'] in {'team_a', 'team_b'} and possession['team'] == self.flight['team'] and
-                    ball_pitch is not None and np.linalg.norm(np.asarray(ball_pitch)-self.flight['origin']) >= 1):
+                    ball_pitch is not None and np.linalg.norm(np.asarray(ball_pitch) - self.flight['origin']) >= 1.0):
                 emitted.append(dict(type='pass_candidate', time_s=time_s, segment_id=segment_id,
                                     source_id=self.flight['owner_id'], receiver_id=possession['owner_id'],
                                     team=possession['team'], evidence='release_acceleration_then_same_team_control'))
                 self.flight = None
-            self.last_owner = dict(time=time_s, owner_id=possession['owner_id'], team=possession['team'])
-        elif possession['state'] in {'unknown', 'contested'}:
+            elif (self.last_owner is not None and possession['owner_id'] != self.last_owner['owner_id'] and
+                    possession['team'] in {'team_a', 'team_b'} and possession['team'] == self.last_owner['team'] and
+                    time_s - self.last_owner['time'] <= 2.5 and
+                    self.last_owner.get('origin') is not None and ball_pitch is not None and
+                    np.linalg.norm(np.asarray(ball_pitch) - self.last_owner['origin']) >= 1.5):
+                emitted.append(dict(type='pass_candidate', time_s=time_s, segment_id=segment_id,
+                                    source_id=self.last_owner['owner_id'], receiver_id=possession['owner_id'],
+                                    team=possession['team'], evidence='teammate_possession_transfer_across_pitch'))
+                self.flight = None
+            self.last_owner = dict(
+                time=time_s,
+                owner_id=possession['owner_id'],
+                team=possession['team'],
+                origin=np.asarray(ball_pitch, float).copy() if ball_pitch is not None else None,
+            )
+        elif possession['state'] == 'contested':
             self.last_owner = self.flight = None
         for item in emitted:
-            item.update(event_id=len(self.events)+1, status='candidate_requires_review',
+            item.update(event_id=len(self.events) + 1, status='candidate_requires_review',
                         trajectory_basis='ball_center_projected_to_floor_assumption')
             self.events.append(item)
         return emitted

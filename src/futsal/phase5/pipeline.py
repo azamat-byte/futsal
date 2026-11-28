@@ -13,12 +13,12 @@ import supervision as sv
 
 from futsal.match.spatial import MovementEngine, SpatialEngine
 from futsal.phase1.pipeline import write_json
-from futsal.phase1.video import VideoReader, VideoWriter
+from futsal.phase1.video import VideoInfo, VideoReader, VideoWriter
 from futsal.phase3.pipeline import position_groups
 from futsal.phase3.radar import SpatialRadar
 from futsal.reid_boundary import InPlayBoundaryFilter
 from futsal.telemetry_sqlite import ShotEventDetector, TelemetrySQLiteStreamer
-from .compositor import BroadcastCompositor, mux_h264_with_audio
+from .compositor import BroadcastCompositor, mux_h264_with_audio, transcode_h264_silent
 
 LOG = logging.getLogger(__name__)
 
@@ -62,6 +62,21 @@ def compute_heatmaps(
             range=[[0.0, width], [0.0, length]],
         )
         heatmaps[f"player_{int(tid)}"] = h.astype(np.float32)
+
+    if "jersey_number" in valid.columns:
+        jersey_numeric = pd.to_numeric(valid["jersey_number"], errors="coerce")
+        with_jersey = valid.assign(_jersey_num=jersey_numeric)
+        with_jersey = with_jersey[with_jersey["_jersey_num"].notna()]
+        for (team, jersey), group in with_jersey.groupby(["team", "_jersey_num"]):
+            if team not in ("team_a", "team_b"):
+                continue
+            h, _, _ = np.histogram2d(
+                group["pitch_y_m"].to_numpy(float),
+                group["pitch_x_m"].to_numpy(float),
+                bins=[bins_y, bins_x],
+                range=[[0.0, width], [0.0, length]],
+            )
+            heatmaps[f"{team}_jersey_{int(jersey)}"] = h.astype(np.float32)
     return heatmaps
 
 
@@ -91,7 +106,7 @@ def build_match_report(
     passes = shots = 0
     if events_df is not None and not events_df.empty and "type" in events_df.columns:
         passes = int((events_df["type"] == "pass_candidate").sum())
-        shots = int((events_df["type"] == "shot_candidate").sum())
+        shots = int(events_df["type"].isin(["shot_candidate", "shot_made"]).sum())
 
     total_dist_a = total_dist_b = 0.0
     if not player_summary_df.empty and "observed_distance_m" in player_summary_df.columns:
@@ -125,10 +140,15 @@ def _load_phase4_frame_log(phase4_dir: Path | None) -> dict[int, dict]:
 
 
 class Phase5Pipeline:
-    """Produces final H.264 broadcast tactical video, player heatmaps, and dashboard analytics bundle."""
+    """Produces final H.264 broadcast tactical video, standalone 2D radar video, heatmaps, and analytics bundle."""
 
-    def __init__(self, radar_opacity: float = 0.85, smoothing_window: int = 5) -> None:
-        self.compositor = BroadcastCompositor(radar_opacity=radar_opacity)
+    def __init__(
+        self,
+        radar_opacity: float = 0.85,
+        smoothing_window: int = 9,
+        team_names: dict[str, str] | None = None,
+    ) -> None:
+        self.compositor = BroadcastCompositor(radar_opacity=radar_opacity, team_names=team_names)
         self.smoothing_window = smoothing_window
 
     def run(
@@ -170,17 +190,32 @@ class Phase5Pipeline:
             current_index, current_rows = next(groups, (None, []))
 
         phase4_frames = _load_phase4_frame_log(phase4)
-        movement = MovementEngine(window=self.smoothing_window)
+        scenes_by_frame: dict[int, dict] = {}
+        p1_str = manifest.get("phase1_run")
+        if p1_str:
+            scenes_file = Path(p1_str) / "scenes.jsonl"
+            if scenes_file.is_file():
+                with scenes_file.open(encoding="utf-8") as sf:
+                    for line in sf:
+                        if line.strip():
+                            rec = json.loads(line)
+                            scenes_by_frame[int(rec["frame_index"])] = rec
+        movement = MovementEngine(window=self.smoothing_window, max_speed_mps=10.0)
         spatial = SpatialEngine(length=length, width=width)
         radar = SpatialRadar(length=length, width=width)
+        radar_info = VideoInfo(*radar.size, info.fps, count)
         boundary_filter = InPlayBoundaryFilter(pitch_length_m=length, pitch_width_m=width)
         db_streamer = TelemetrySQLiteStreamer(output / "telemetry.db")
         shot_detector = ShotEventDetector(pitch_length_m=length, pitch_width_m=width, db_streamer=db_streamer)
 
         raw_video_path = output / "raw_broadcast.mp4"
         final_video_path = output / "broadcast_tactical.mp4"
+        raw_radar_path = output / "raw_radar.mp4"
+        final_radar_path = output / "radar.mp4"
         tactical_records: list[dict] = []
+        timeline_rows: list[dict] = []
         enriched_all: list[dict] = []
+        track_identity_map: dict[int, tuple[int | None, str | None]] = {}
         controlled_counts = {"team_a": 0, "team_b": 0}
         frames_done = 0
         last_segment = None
@@ -199,13 +234,44 @@ class Phase5Pipeline:
         write_json(output / "run.json", run_meta)
 
         try:
-            with VideoReader(video) as reader, VideoWriter(raw_video_path, info) as writer:
+            with (
+                VideoReader(video) as reader,
+                VideoWriter(raw_video_path, info) as writer,
+                VideoWriter(raw_radar_path, radar_info) as radar_writer,
+            ):
                 for index, frame in reader.frames(start, count):
                     rows = current_rows if current_index == index else []
                     if rows:
                         current_index, current_rows = next(groups, (None, []))
 
                     time_s = index / info.fps
+                    scene_info = scenes_by_frame.get(index)
+                    is_paused = scene_info is not None and not scene_info.get("is_tactical", True)
+                    if is_paused:
+                        movement.reset()
+                        self.compositor.reset()
+                        scene_lbl = str(scene_info.get("scene_label") or "Replay / Close-up")
+                        paused_radar = radar.render_spatial([], {}, status="paused: non-broadcast", units=units)
+                        radar_writer.write(paused_radar)
+                        writer.write(self.compositor.render_paused_frame(frame, scene_label=scene_lbl))
+                        timeline_rows.append({
+                            "frame_index": index,
+                            "timestamp_s": time_s,
+                            "team_a_control_pct": None,
+                            "team_b_control_pct": None,
+                            "possession_state": "paused",
+                            "possession_team": None,
+                            "possession_owner_id": None,
+                            "ball_pitch_x_m": None,
+                            "ball_pitch_y_m": None,
+                            "team_a_hull_area_m2": None,
+                            "team_b_hull_area_m2": None,
+                        })
+                        frames_done += 1
+                        if frames_done % 200 == 0:
+                            LOG.info("Phase 5 rendered %d/%d frames", frames_done, count)
+                        continue
+
                     segment = rows[0]["segment_id"] if rows else (last_segment or 0)
                     if last_segment is not None and segment != last_segment:
                         movement.reset()
@@ -225,15 +291,27 @@ class Phase5Pipeline:
                     poss_a_pct = (100.0 * controlled_counts["team_a"] / tot_poss) if tot_poss else None
 
                     enriched = []
+                    owner_id = possession.get("owner_id")
                     for row in rows:
                         row_checked = boundary_filter.update_row(row)
                         move = movement.update(row_checked, time_s, row_checked.get("anchor_frame"))
+                        tid = int(row_checked["track_id"])
+                        if row_checked.get("jersey_number") not in ("", None):
+                            track_identity_map[tid] = (
+                                int(float(row_checked["jersey_number"])),
+                                row_checked.get("player_name"),
+                            )
                         item = {
                             **row_checked,
                             **move,
                             "possession_state": possession.get("state"),
-                            "possession_owner_id": possession.get("owner_id"),
+                            "possession_owner_id": owner_id,
                             "possession_team": possession.get("team"),
+                            "in_possession": (
+                                possession.get("state") == "controlled"
+                                and owner_id is not None
+                                and int(owner_id) == tid
+                            ),
                         }
                         enriched.append(item)
                         enriched_all.append(item)
@@ -252,6 +330,21 @@ class Phase5Pipeline:
 
                     tactical = spatial.update(enriched, time_s)
                     tactical_records.append({"frame_index": index, "timestamp_s": time_s, **tactical})
+                    hull_areas = {h["team"]: h["area_m2"] for h in tactical.get("hulls", [])}
+                    ctrl_a = tactical.get("team_a_control_pct")
+                    timeline_rows.append({
+                        "frame_index": index,
+                        "timestamp_s": time_s,
+                        "team_a_control_pct": ctrl_a,
+                        "team_b_control_pct": (100.0 - ctrl_a) if ctrl_a is not None else None,
+                        "possession_state": possession.get("state"),
+                        "possession_team": possession.get("team"),
+                        "possession_owner_id": owner_id,
+                        "ball_pitch_x_m": ball_pitch[0] if ball_pitch else None,
+                        "ball_pitch_y_m": ball_pitch[1] if ball_pitch else None,
+                        "team_a_hull_area_m2": hull_areas.get("team_a"),
+                        "team_b_hull_area_m2": hull_areas.get("team_b"),
+                    })
 
                     cal_status = enriched[0]["calibration_status"] if enriched else "no_observations"
                     radar_img = radar.render_spatial(enriched, tactical, status=cal_status, units=units)
@@ -259,6 +352,7 @@ class Phase5Pipeline:
                         bp = radar.point(ball_pitch[0], ball_pitch[1])
                         cv2.circle(radar_img, bp, 5, (0, 215, 255), -1, cv2.LINE_AA)
                         cv2.circle(radar_img, bp, 6, (15, 15, 15), 1, cv2.LINE_AA)
+                    radar_writer.write(radar_img)
 
                     boxes = np.array([[r[k] for k in ("x1", "y1", "x2", "y2")] for r in enriched]).reshape(-1, 4)
                     detections = sv.Detections(
@@ -280,7 +374,7 @@ class Phase5Pipeline:
                         radar_img=radar_img,
                         frame_index=index,
                         segment_id=segment,
-                        team_a_control_pct=tactical.get("team_a_control_pct"),
+                        team_a_control_pct=ctrl_a,
                         team_a_possession_pct=poss_a_pct,
                     )
                     writer.write(scene)
@@ -291,9 +385,13 @@ class Phase5Pipeline:
             h264_ok = mux_h264_with_audio(raw_video_path, video, final_video_path, start, frames_done, info.fps)
             if raw_video_path.exists() and final_video_path.exists():
                 raw_video_path.unlink(missing_ok=True)
+            transcode_h264_silent(raw_radar_path, final_radar_path)
+            if raw_radar_path.exists() and final_radar_path.exists():
+                raw_radar_path.unlink(missing_ok=True)
 
             tracks_df = pd.DataFrame(enriched_all)
             tracks_df.to_csv(output / "dashboard_tracks.csv", index=False)
+            pd.DataFrame(timeline_rows).to_csv(output / "tactical_timeline.csv", index=False)
 
             player_summary_df = pd.DataFrame(
                 movement.summary(),
@@ -305,15 +403,53 @@ class Phase5Pipeline:
             )
             player_summary_df.to_csv(output / "player_summary.csv", index=False)
 
-            events_df = None
+            base_event_cols = [
+                "event_id", "type", "time_s", "segment_id", "source_id", "receiver_id",
+                "team", "evidence", "status", "trajectory_basis",
+                "source_jersey", "receiver_jersey", "source_name", "receiver_name",
+            ]
             if phase4 and (phase4 / "events.csv").is_file():
                 events_df = pd.read_csv(phase4 / "events.csv")
-                events_df.to_csv(output / "events.csv", index=False)
             else:
-                events_df = pd.DataFrame(
-                    columns=["event_id", "type", "time_s", "segment_id", "source_id", "receiver_id", "team", "evidence"]
+                events_df = pd.DataFrame(columns=base_event_cols[:10])
+
+            shot_events = db_streamer.query_events("Shot Made")
+            if shot_events:
+                extra_shots = []
+                next_eid = int(events_df["event_id"].max()) + 1 if (not events_df.empty and "event_id" in events_df.columns) else 1
+                for sev in shot_events:
+                    tm_raw = "team_a" if sev["team"] == "Team A" else ("team_b" if sev["team"] == "Team B" else sev["team"])
+                    extra_shots.append({
+                        "event_id": next_eid,
+                        "type": "shot_made",
+                        "time_s": sev["timestamp_s"],
+                        "segment_id": 0,
+                        "source_id": sev["tracker_id"],
+                        "receiver_id": None,
+                        "team": tm_raw,
+                        "evidence": "penalty_box_strike_to_goal_mouth",
+                        "status": "candidate_requires_review",
+                        "trajectory_basis": "ball_center_projected_to_floor_assumption",
+                    })
+                    next_eid += 1
+                events_df = pd.concat([events_df, pd.DataFrame(extra_shots)], ignore_index=True)
+
+            if not events_df.empty:
+                events_df["source_jersey"] = events_df["source_id"].apply(
+                    lambda x: track_identity_map.get(int(float(x)), (None, None))[0] if pd.notna(x) else None
                 )
-                events_df.to_csv(output / "events.csv", index=False)
+                events_df["receiver_jersey"] = events_df["receiver_id"].apply(
+                    lambda x: track_identity_map.get(int(float(x)), (None, None))[0] if pd.notna(x) else None
+                )
+                events_df["source_name"] = events_df["source_id"].apply(
+                    lambda x: track_identity_map.get(int(float(x)), (None, None))[1] if pd.notna(x) else None
+                )
+                events_df["receiver_name"] = events_df["receiver_id"].apply(
+                    lambda x: track_identity_map.get(int(float(x)), (None, None))[1] if pd.notna(x) else None
+                )
+            else:
+                events_df = pd.DataFrame(columns=base_event_cols)
+            events_df.to_csv(output / "events.csv", index=False)
 
             heatmaps = compute_heatmaps(tracks_df, length=length, width=width)
             np.savez_compressed(output / "heatmaps.npz", **heatmaps)
@@ -321,7 +457,7 @@ class Phase5Pipeline:
             report = build_match_report(tracks_df, player_summary_df, events_df, tactical_records)
             report["h264_encoded"] = h264_ok
             report["sqlite_jersey_summary"] = db_streamer.query_player_match_totals()
-            report["shot_events"] = db_streamer.query_events("Shot Made")
+            report["shot_events"] = shot_events
             write_json(output / "match_report.json", report)
 
             run_meta.update(status="completed", frames_processed=frames_done, **report)
