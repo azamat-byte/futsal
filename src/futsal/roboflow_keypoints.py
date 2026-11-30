@@ -20,7 +20,7 @@ from futsal.phase2.geometry import Homography
 
 LOG = logging.getLogger(__name__)
 DEFAULT_KEYPOINT_MODEL_ID = "s-workspace-bimfr/keypoints-ovj9c-11-rfdetr-keypoint-two-stage-t1"
-DEFAULT_DETECTION_MODEL_ID = "s-workspace-bimfr/new_futsal-2-rfdetr-medium-t1"
+DEFAULT_DETECTION_MODEL_ID = "abc-dctfs/new_futsal-z76hb-1-rfdetr-small-t1"
 
 # Exact 26-point court schema (configs/court_schema_26.json) for s-workspace-bimfr/keypoints-ovj9c
 COURT_26_POINTS: list[tuple[str, tuple[float, float]]] = [

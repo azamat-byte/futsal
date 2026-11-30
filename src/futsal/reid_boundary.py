@@ -557,6 +557,95 @@ def _compute_max_peer_iou(index: int, boxes: np.ndarray) -> float:
     return float(np.max(iou))
 
 
+def compute_box_ios(box_small: np.ndarray, boxes_large: np.ndarray) -> np.ndarray:
+    """Compute Intersection over Smaller Area (IoS) between one number box and N player boxes."""
+    if len(boxes_large) == 0:
+        return np.empty((0,), dtype=np.float64)
+    x1 = np.maximum(box_small[0], boxes_large[:, 0])
+    y1 = np.maximum(box_small[1], boxes_large[:, 1])
+    x2 = np.minimum(box_small[2], boxes_large[:, 2])
+    y2 = np.minimum(box_small[3], boxes_large[:, 3])
+    inter = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    area_s = max(1e-6, float((box_small[2] - box_small[0]) * (box_small[3] - box_small[1])))
+    area_l = np.maximum(1e-6, (boxes_large[:, 2] - boxes_large[:, 0]) * (boxes_large[:, 3] - boxes_large[:, 1]))
+    return inter / np.minimum(area_s, area_l)
+
+
+def match_numbers_to_players_ios(
+    number_boxes: list[dict] | list[tuple[float, float, float, float, float]] | np.ndarray | None,
+    player_boxes: np.ndarray,
+    min_ios: float = 0.80,
+    min_confidence: float = 0.25,
+) -> dict[int, tuple[np.ndarray, float]]:
+    """Associate detected jersey-number boxes to player boxes via Intersection over Smaller Area (IoS).
+
+    Rejects ambiguous detections that overlap two players simultaneously so occluded collisions never
+    leak a teammate's or opponent's number onto the wrong track.
+    """
+    if number_boxes is None or len(number_boxes) == 0 or len(player_boxes) == 0:
+        return {}
+    matched: dict[int, tuple[np.ndarray, float]] = {}
+    player_areas = np.maximum(1e-6, (player_boxes[:, 2] - player_boxes[:, 0]) * (player_boxes[:, 3] - player_boxes[:, 1]))
+
+    for item in number_boxes:
+        if isinstance(item, Mapping):
+            nx1, ny1, nx2, ny2 = float(item["x1"]), float(item["y1"]), float(item["x2"]), float(item["y2"])
+            nconf = float(item.get("confidence", 1.0))
+        else:
+            nx1, ny1, nx2, ny2 = float(item[0]), float(item[1]), float(item[2]), float(item[3])
+            nconf = float(item[4]) if len(item) >= 5 else 1.0
+        if nconf < min_confidence or nx2 <= nx1 or ny2 <= ny1:
+            continue
+        nbox = np.array([nx1, ny1, nx2, ny2], dtype=np.float64)
+        n_area = (nx2 - nx1) * (ny2 - ny1)
+        ios = compute_box_ios(nbox, player_boxes)
+        order = np.argsort(-ios)
+        best_idx = int(order[0])
+        best_ios = float(ios[best_idx])
+        if best_ios < min_ios:
+            continue
+        # Reject ambiguous overlap when a second player also contains >= 60% of the same number box
+        if len(order) > 1 and float(ios[int(order[1])]) >= 0.60:
+            continue
+        # Sanity check: number box must be strictly smaller than the player and sit above the boots
+        pbox = player_boxes[best_idx]
+        if n_area > 0.45 * float(player_areas[best_idx]):
+            continue
+        ny_center = 0.5 * (ny1 + ny2)
+        if ny_center > pbox[1] + 0.85 * (pbox[3] - pbox[1]):
+            continue
+        prev = matched.get(best_idx)
+        if prev is None or nconf > prev[1]:
+            matched[best_idx] = (nbox, nconf)
+    return matched
+
+
+def crop_padded_number_box(
+    frame: np.ndarray,
+    box_xyxy: np.ndarray | list[float] | tuple[float, float, float, float],
+    pad_px: int = 8,
+    pad_ratio: float = 0.35,
+) -> np.ndarray | None:
+    """Crop a detected jersey-number box with adaptive padding so digit strokes are never clipped."""
+    box = np.asarray(box_xyxy, dtype=float).ravel()
+    if box.shape != (4,) or not np.isfinite(box).all():
+        return None
+    x1, y1, x2, y2 = box
+    bw, bh = x2 - x1, y2 - y1
+    if bw < 4.0 or bh < 6.0:
+        return None
+    h, w = frame.shape[:2]
+    px = max(float(pad_px), float(pad_ratio) * bw)
+    py = max(float(pad_px), float(pad_ratio) * bh)
+    cx1 = int(np.clip(round(x1 - px), 0, w))
+    cy1 = int(np.clip(round(y1 - py), 0, h))
+    cx2 = int(np.clip(round(x2 + px), 0, w))
+    cy2 = int(np.clip(round(y2 + py), 0, h))
+    if (cx2 - cx1) < 8 or (cy2 - cy1) < 8:
+        return None
+    return frame[cy1:cy2, cx1:cx2].copy()
+
+
 class TrackJerseyResolver:
     """Two-stage track-level jersey resolver: Top-K sharpest unoccluded crops + global Hungarian assignment.
 
@@ -579,6 +668,11 @@ class TrackJerseyResolver:
         min_agreement: float = 0.40,
         max_jersey_number: int = 99,
         reid_similarity_threshold: float = 0.80,
+        use_clahe: bool | None = None,
+        query_shorts_fallback: bool = True,
+        number_min_ios: float = 0.80,
+        number_min_conf: float = 0.25,
+        number_pad_px: int = 8,
     ) -> None:
         self.ocr = ocr
         self.embedder = embedder or SigLIPEmbedder()
@@ -587,6 +681,7 @@ class TrackJerseyResolver:
             for team, players in (roster_map or {}).items()
         }
         self.top_k = max(1, int(top_k))
+        self.pool_size = max(32, self.top_k * 4)
         self.min_frame_gap = max(1, int(min_frame_gap))
         self.max_peer_iou = float(max_peer_iou)
         self.min_box_width = float(min_box_width)
@@ -595,26 +690,111 @@ class TrackJerseyResolver:
         self.min_agreement = float(min_agreement)
         self.max_jersey_number = int(max_jersey_number)
         self.reid_similarity_threshold = float(reid_similarity_threshold)
+        if use_clahe is None:
+            # Qwen-VL performs better on clean bicubic upscaling (CLAHE adds halos on green-on-yellow/stripes)
+            ocr_mid = str(getattr(ocr, "model_id", "")).lower()
+            self.use_clahe = "qwen" not in ocr_mid
+        else:
+            self.use_clahe = bool(use_clahe)
+        self.query_shorts_fallback = bool(query_shorts_fallback)
+        self.number_min_ios = float(number_min_ios)
+        self.number_min_conf = float(number_min_conf)
+        self.number_pad_px = int(number_pad_px)
 
-        # (segment_id, track_id) -> list of (quality_score, frame_index, torso_crop_bgr)
-        self._candidates: dict[tuple[int, int], list[tuple[float, int, np.ndarray]]] = {}
-        # (segment_id, track_id) -> list of (quality_score, full_crop_bgr) for optional SigLIP Re-ID
-        self._full_crops: dict[tuple[int, int], list[tuple[float, np.ndarray]]] = {}
+        # (segment_id, track_id) -> list of (quality_score, frame_index, tight_number_crop_bgr, row_team_key)
+        self._number_candidates: dict[tuple[int, int], list[tuple[float, int, np.ndarray, str]]] = {}
+        # (segment_id, track_id) -> list of (quality_score, frame_index, torso_crop_bgr, row_team_key)
+        self._candidates: dict[tuple[int, int], list[tuple[float, int, np.ndarray, str]]] = {}
+        # (segment_id, track_id) -> list of (quality_score, frame_index, shorts_crop_bgr, row_team_key)
+        self._shorts_candidates: dict[tuple[int, int], list[tuple[float, int, np.ndarray, str]]] = {}
+        # (segment_id, track_id) -> list of (quality_score, full_crop_bgr, row_team_key) for optional SigLIP Re-ID
+        self._full_crops: dict[tuple[int, int], list[tuple[float, np.ndarray, str]]] = {}
         self._track_team: dict[tuple[int, int], Counter] = {}
         # (segment_id, track_id) -> set of frame indices where track appeared (for temporal overlap conflict graph)
         self._track_frames: dict[tuple[int, int], set[int]] = {}
         self.profiles: dict[tuple[str, int], PlayerProfile] = {}
         self.track_assignments: dict[tuple[int, int], tuple[str, int, str]] = {}
         self.raw_votes_log: dict[tuple[int, int], list[int | None]] = {}
+        self.number_box_resolved_tracks: set[tuple[int, int]] = set()
 
-    def collect_frame(self, frame: np.ndarray, rows: list[dict], frame_index: int) -> None:
-        """Score and keep the top-K cleanest unoccluded torso crops per track from `frame`."""
+    @staticmethod
+    def _select_temporally_spread(
+        samples: list[tuple[float, int, np.ndarray, str]],
+        k: int,
+    ) -> list[tuple[float, int, np.ndarray, str]]:
+        """Pick up to `k` sharpest crops spread across the track's full lifespan so long tracks catch back turns."""
+        if len(samples) <= k:
+            return sorted(samples, key=lambda s: -s[0])
+        frames = [s[1] for s in samples]
+        f_min, f_max = min(frames), max(frames)
+        if f_max <= f_min:
+            return sorted(samples, key=lambda s: -s[0])[:k]
+
+        bin_w = (f_max - f_min + 1) / float(k)
+        bins: dict[int, tuple[float, int, np.ndarray, str]] = {}
+        for s in samples:
+            b = min(k - 1, int((s[1] - f_min) / bin_w))
+            if b not in bins or s[0] > bins[b][0]:
+                bins[b] = s
+
+        picked = list(bins.values())
+        picked_frames = {s[1] for s in picked}
+        if len(picked) < k:
+            for s in sorted(samples, key=lambda x: -x[0]):
+                if s[1] not in picked_frames:
+                    picked.append(s)
+                    picked_frames.add(s[1])
+                    if len(picked) >= k:
+                        break
+        return sorted(picked, key=lambda s: -s[0])
+
+    def _prepare_crop(self, crop: np.ndarray, is_tight_number: bool = False) -> np.ndarray:
+        if self.use_clahe:
+            return preprocess_for_ocr(crop, scale=4 if is_tight_number else 3)
+        h, w = crop.shape[:2]
+        scale = 4 if is_tight_number else 3
+        return cv2.resize(crop, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC)
+
+    def _insert_spaced_sample(
+        self,
+        bucket: list[tuple[float, int, np.ndarray, str]],
+        sample: tuple[float, int, np.ndarray, str],
+        max_size: int,
+        min_gap: int,
+    ) -> None:
+        q, frame_index, _, _ = sample
+        for idx_b, (old_q, old_f, _, _) in enumerate(bucket):
+            if abs(frame_index - old_f) < min_gap:
+                if q > old_q:
+                    bucket[idx_b] = sample
+                return
+        if len(bucket) < max_size:
+            bucket.append(sample)
+        else:
+            min_idx = min(range(len(bucket)), key=lambda k: bucket[k][0])
+            if q > bucket[min_idx][0]:
+                bucket[min_idx] = sample
+
+    def collect_frame(
+        self,
+        frame: np.ndarray,
+        rows: list[dict],
+        frame_index: int,
+        number_boxes: list[dict] | list[tuple[float, float, float, float, float]] | np.ndarray | None = None,
+    ) -> None:
+        """Score and keep temporally spaced tight number crops (when detected) plus unoccluded torso/shorts crops."""
         if not rows or frame is None or frame.size == 0:
             return
         h, w = frame.shape[:2]
         boxes = np.asarray(
             [[float(r["x1"]), float(r["y1"]), float(r["x2"]), float(r["y2"])] for r in rows],
             dtype=np.float64,
+        )
+        matched_numbers = match_numbers_to_players_ios(
+            number_boxes=number_boxes,
+            player_boxes=boxes,
+            min_ios=self.number_min_ios,
+            min_confidence=self.number_min_conf,
         )
         for i, row in enumerate(rows):
             role = str(row.get("role", "player"))
@@ -628,6 +808,22 @@ class TrackJerseyResolver:
             tkey = (seg, tid)
             self._track_team.setdefault(tkey, Counter())[team_key] += 1
             self._track_frames.setdefault(tkey, set()).add(int(frame_index))
+
+            # Priority 1: Stage-1 RF-DETR tight `number` box matched cleanly via IoS (even under mild body overlap!)
+            if i in matched_numbers:
+                nbox, nconf = matched_numbers[i]
+                ncrop = crop_padded_number_box(frame, nbox, pad_px=self.number_pad_px)
+                if ncrop is not None:
+                    nbw, nbh = float(nbox[2] - nbox[0]), float(nbox[3] - nbox[1])
+                    nq = nconf * compute_crop_quality(ncrop) * min(2.0, max(nbw, nbh) / 20.0)
+                    if nq > 0.0:
+                        nbucket = self._number_candidates.setdefault(tkey, [])
+                        self._insert_spaced_sample(
+                            nbucket,
+                            (nq, int(frame_index), ncrop, team_key),
+                            max_size=self.pool_size,
+                            min_gap=max(2, self.min_frame_gap // 2),
+                        )
 
             x1, y1, x2, y2 = boxes[i]
             bw, bh = x2 - x1, y2 - y1
@@ -648,21 +844,26 @@ class TrackJerseyResolver:
                 continue
 
             bucket = self._candidates.setdefault(tkey, [])
-            # Enforce temporal spacing so top_k captures distinct poses rather than consecutive duplicates
-            replaced = False
-            for idx_b, (old_q, old_f, _) in enumerate(bucket):
-                if abs(frame_index - old_f) < self.min_frame_gap:
-                    if q > old_q:
-                        bucket[idx_b] = (q, int(frame_index), torso)
-                    replaced = True
-                    break
-            if not replaced:
-                if len(bucket) < self.top_k:
-                    bucket.append((q, int(frame_index), torso))
-                else:
-                    min_idx = min(range(len(bucket)), key=lambda k: bucket[k][0])
-                    if q > bucket[min_idx][0]:
-                        bucket[min_idx] = (q, int(frame_index), torso)
+            self._insert_spaced_sample(
+                bucket,
+                (q, int(frame_index), torso, team_key),
+                max_size=self.pool_size,
+                min_gap=self.min_frame_gap,
+            )
+
+            # Harvest top-3 sharpest shorts crops as fallback for front-facing players
+            if self.query_shorts_fallback:
+                shorts = crop_shorts_region(frame, boxes[i])
+                if shorts is not None:
+                    sq = compute_crop_quality(shorts) * (1.0 - peer_iou) * min(2.0, bh / 80.0)
+                    if sq > 0.0:
+                        sb = self._shorts_candidates.setdefault(tkey, [])
+                        self._insert_spaced_sample(
+                            sb,
+                            (sq, int(frame_index), shorts, team_key),
+                            max_size=3,
+                            min_gap=self.min_frame_gap,
+                        )
 
             # Save up to 4 sharpest full-body crops for optional SigLIP cross-cut Re-ID
             fx1, fy1 = max(0, int(round(x1))), max(0, int(round(y1)))
@@ -670,56 +871,100 @@ class TrackJerseyResolver:
             if fx2 > fx1 and fy2 > fy1:
                 fb = self._full_crops.setdefault(tkey, [])
                 if len(fb) < 4:
-                    fb.append((q, frame[fy1:fy2, fx1:fx2].copy()))
+                    fb.append((q, frame[fy1:fy2, fx1:fx2].copy(), team_key))
                 else:
                     min_fi = min(range(len(fb)), key=lambda k: fb[k][0])
                     if q > fb[min_fi][0]:
-                        fb[min_fi] = (q, frame[fy1:fy2, fx1:fx2].copy())
+                        fb[min_fi] = (q, frame[fy1:fy2, fx1:fx2].copy(), team_key)
 
     def resolve(self) -> dict[tuple[int, int], tuple[str, int, str]]:
-        """Run OCR on top-K crops per track, then solve optimal 1-to-1 Hungarian assignment per (segment, team)."""
+        """Run OCR on tight number crops first (with torso+shorts fallback), then solve conflict-aware Hungarian 1-to-1."""
         self.profiles.clear()
         self.track_assignments.clear()
         self.raw_votes_log.clear()
+        self.number_box_resolved_tracks.clear()
 
         if self.ocr is None:
             return {}
 
-        # Step 1: Query OCR on ONLY the top-K cleanest crops per track and build quality-weighted vote scores
-        # Group eligible track vote dicts by (segment_id, team_key)
+        # Step 1: Query OCR — Priority 1: Stage-1 RF-DETR tight `number` crops; Priority 2: Torso + Shorts fallback
         grouped_scores: dict[tuple[int, str], dict[tuple[int, int], dict[int, float]]] = {}
-        total_crops = sum(len(v) for v in self._candidates.values())
+        all_tracks = sorted(set(self._candidates.keys()) | set(self._number_candidates.keys()))
         LOG.info(
-            "TrackJerseyResolver: running OCR on %d top-K sharp crops across %d tracks",
-            total_crops,
-            len(self._candidates),
+            "TrackJerseyResolver: resolving %d tracks (%d with RF-DETR tight number boxes)",
+            len(all_tracks),
+            len(self._number_candidates),
         )
 
-        for tkey, samples in sorted(self._candidates.items()):
+        for tkey in all_tracks:
+            if tkey not in self._track_team:
+                continue
             seg, _tid = tkey
             team_key = self._track_team[tkey].most_common(1)[0][0]
-            # Sort sharpest first
-            samples_sorted = sorted(samples, key=lambda s: -s[0])
             vote_weights: dict[int, float] = {}
             vote_counts: Counter[int] = Counter()
             raw_reads: list[int | None] = []
 
-            high_conf_unanimous = 0
-            for quality, _f_idx, crop in samples_sorted:
-                proc_crop = preprocess_for_ocr(crop)
-                if hasattr(self.ocr, "read_number_with_confidence"):
-                    pred, conf = self.ocr.read_number_with_confidence(proc_crop)
-                else:
-                    pred, conf = self.ocr.read_number(proc_crop), 1.0
-                raw_reads.append(pred)
-                if pred is not None and 1 <= int(pred) <= self.max_jersey_number:
-                    num = int(pred)
-                    vote_counts[num] += 1
-                    vote_weights[num] = vote_weights.get(num, 0.0) + float(np.log1p(quality)) * max(0.1, float(conf))
-                    if float(conf) >= 0.85 and len(vote_counts) == 1:
-                        high_conf_unanimous += 1
-                        if high_conf_unanimous >= 4:
-                            break
+            # Stage A: Tight RF-DETR `number` crops (strips away jersey stripes & sponsor logos!)
+            num_pool = self._number_candidates.get(tkey, [])
+            if num_pool:
+                same_team_num = [s for s in num_pool if s[3] == team_key]
+                chosen_num = self._select_temporally_spread(same_team_num or num_pool, self.top_k)
+                high_conf_unanimous = 0
+                for quality, _f_idx, ncrop, _tm in chosen_num:
+                    proc_n = self._prepare_crop(ncrop, is_tight_number=True)
+                    if hasattr(self.ocr, "read_number_with_confidence"):
+                        pred, conf = self.ocr.read_number_with_confidence(proc_n)
+                    else:
+                        pred, conf = self.ocr.read_number(proc_n), 1.0
+                    raw_reads.append(pred)
+                    if pred is not None and 1 <= int(pred) <= self.max_jersey_number:
+                        num = int(pred)
+                        vote_counts[num] += 1
+                        vote_weights[num] = vote_weights.get(num, 0.0) + float(np.log1p(quality)) * max(0.1, float(conf))
+                        if float(conf) >= 0.85 and len(vote_counts) == 1:
+                            high_conf_unanimous += 1
+                            if high_conf_unanimous >= 4:
+                                break
+                if sum(vote_counts.values()) >= self.min_votes:
+                    self.number_box_resolved_tracks.add(tkey)
+
+            # Stage B: Fallback to temporally-spread sharp torso crops if tight number boxes didn't reach consensus
+            if sum(vote_counts.values()) < self.min_votes and tkey in self._candidates:
+                torso_pool = self._candidates[tkey]
+                same_team_torso = [s for s in torso_pool if s[3] == team_key]
+                chosen_torso = self._select_temporally_spread(same_team_torso or torso_pool, self.top_k)
+                high_conf_unanimous = 0
+                for quality, _f_idx, crop, _tm in chosen_torso:
+                    proc_crop = self._prepare_crop(crop, is_tight_number=False)
+                    if hasattr(self.ocr, "read_number_with_confidence"):
+                        pred, conf = self.ocr.read_number_with_confidence(proc_crop)
+                    else:
+                        pred, conf = self.ocr.read_number(proc_crop), 1.0
+                    raw_reads.append(pred)
+                    if pred is not None and 1 <= int(pred) <= self.max_jersey_number:
+                        num = int(pred)
+                        vote_counts[num] += 1
+                        vote_weights[num] = vote_weights.get(num, 0.0) + float(np.log1p(quality)) * max(0.1, float(conf))
+                        if float(conf) >= 0.85 and len(vote_counts) == 1:
+                            high_conf_unanimous += 1
+                            if high_conf_unanimous >= 4:
+                                break
+
+            # Stage C: Fallback to sharpest team-consistent shorts crops ONLY when still below min_votes
+            if self.query_shorts_fallback and sum(vote_counts.values()) < self.min_votes:
+                shorts_pool = [s for s in self._shorts_candidates.get(tkey, []) if s[3] == team_key]
+                for sq, _sf_idx, scrop, _stm in sorted(shorts_pool, key=lambda x: -x[0])[:2]:
+                    proc_s = self._prepare_crop(scrop, is_tight_number=False)
+                    if hasattr(self.ocr, "read_number_with_confidence"):
+                        spred, sconf = self.ocr.read_number_with_confidence(proc_s)
+                    else:
+                        spred, sconf = self.ocr.read_number(proc_s), 1.0
+                    raw_reads.append(spred)
+                    if spred is not None and 1 <= int(spred) <= self.max_jersey_number:
+                        snum = int(spred)
+                        vote_counts[snum] += 1
+                        vote_weights[snum] = vote_weights.get(snum, 0.0) + float(np.log1p(sq)) * max(0.1, float(sconf))
 
             self.raw_votes_log[tkey] = raw_reads
             valid_total = sum(vote_counts.values())
@@ -786,8 +1031,9 @@ class TrackJerseyResolver:
                     if tk[1] not in profile.historical_tracker_ids:
                         profile.historical_tracker_ids.append(tk[1])
                     if self.embedder.use_pretrained or self.embedder._embed_fn is not None:
-                        for _, fcrop in self._full_crops.get(tk, []):
-                            profile.add_embedding(self.embedder.embed(fcrop))
+                        for _, fcrop, ftm in self._full_crops.get(tk, []):
+                            if ftm == team_key:
+                                profile.add_embedding(self.embedder.embed(fcrop))
 
                 if not newly_assigned:
                     break
@@ -808,7 +1054,8 @@ class TrackJerseyResolver:
                     a_frames = self._track_frames.get(atk, set())
                     if not tk_frames or not a_frames or len(tk_frames & a_frames) >= 2:
                         blocked_jerseys.add(ajnum)
-                embs = [self.embedder.embed(fc) for _, fc in self._full_crops[tk]]
+                same_fc = [fc for _, fc, ftm in self._full_crops[tk] if ftm == team_key]
+                embs = [self.embedder.embed(fc) for fc in (same_fc or [fc for _, fc, _ in self._full_crops[tk]])]
                 embs = [e for e in embs if e is not None]
                 if not embs:
                     continue

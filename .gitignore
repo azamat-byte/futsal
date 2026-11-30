@@ -25,3 +25,5 @@ Ultralytics/
 *.sqlite*
 *.db
 1112-2min-*/
+presentation_pack/
+*.pptx

@@ -214,7 +214,7 @@ class VLMJerseyOCR:
         max_new_tokens: int = 8,
         prompt: str | None = None,
         max_jersey_number: int = 99,
-        min_confidence: float = 0.65,
+        min_confidence: float | None = None,
         predict_fn: Callable[[np.ndarray, str], str] | None = None,
     ) -> None:
         self.model_id = model_id
@@ -224,7 +224,12 @@ class VLMJerseyOCR:
         # and ABSTAIN_VLM_PROMPT for real VLM models to prevent hallucinations on blank/blurry chests.
         self.prompt = prompt if prompt is not None else (STRICT_VLM_PROMPT if predict_fn is not None else ABSTAIN_VLM_PROMPT)
         self.max_jersey_number = int(max_jersey_number)
-        self.min_confidence = float(min_confidence)
+        if min_confidence is None:
+            # Empirically calibrated digit-token softmax gap:
+            # Qwen2.5-VL hallucinations <= 0.25 vs real hard reads >= 0.33; SmolVLM <= 0.28 vs >= 0.82
+            self.min_confidence = 0.33 if "qwen" in model_id.lower() else 0.65
+        else:
+            self.min_confidence = float(min_confidence)
         self._predict_fn = predict_fn
         self._processor = None
         self._model = None
@@ -237,23 +242,40 @@ class VLMJerseyOCR:
 
         resolved_device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
         dtype = torch.float16 if "cuda" in str(resolved_device) else torch.float32
-        self._processor = AutoProcessor.from_pretrained(self.model_id)
+        is_qwen = "qwen" in self.model_id.lower()
+        is_bnb_4bit = ("4bit" in self.model_id.lower() or "bnb" in self.model_id.lower()) and "cuda" in str(resolved_device)
+
+        proc_kwargs: dict[str, object] = {}
+        if is_qwen:
+            # Cap dynamic ViT pixel budget for small jersey crops (keeps 4GB GPU VRAM headroom & fast inference)
+            proc_kwargs = {"min_pixels": 56 * 56, "max_pixels": 196 * 28 * 28}
+        self._processor = AutoProcessor.from_pretrained(self.model_id, **proc_kwargs)
         # Disable multi-tile image splitting for small jersey crops: 5x-10x faster and avoids slicing 2-digit numbers!
         img_proc = getattr(self._processor, "image_processor", None)
         if img_proc is not None and hasattr(img_proc, "do_image_splitting"):
             img_proc.do_image_splitting = False
+
+        load_kwargs: dict[str, object] = {}
+        if is_bnb_4bit:
+            dev_idx = 0 if str(resolved_device) == "cuda" else resolved_device
+            load_kwargs["device_map"] = {"": dev_idx}
+
         try:
             self._model = AutoModelForImageTextToText.from_pretrained(
                 self.model_id,
                 dtype=dtype,
-            ).to(resolved_device)
+                **load_kwargs,
+            )
         except TypeError:
             self._model = AutoModelForImageTextToText.from_pretrained(
                 self.model_id,
                 torch_dtype=dtype,
-            ).to(resolved_device)
+                **load_kwargs,
+            )
+        if not is_bnb_4bit:
+            self._model = self._model.to(resolved_device)
         self._model.eval()
-        self.device = resolved_device
+        self.device = "cuda:0" if str(resolved_device) == "cuda" else str(resolved_device)
 
     def read_number_with_confidence(self, torso_crop_bgr: np.ndarray | None) -> tuple[int | None, float]:
         """Run VLM OCR on a BGR upper-torso crop and return `(parsed_number_or_None, min_digit_token_prob)`.

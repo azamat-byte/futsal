@@ -93,7 +93,7 @@ def test_http_request_preserves_model_id_confidence_and_header(monkeypatch):
     detector.session.post = MagicMock(return_value=response(200, {"predictions": [prediction()]}))
     result = detector.detect(np.zeros((100, 120, 3), np.uint8))
     args, kwargs = detector.session.post.call_args
-    assert args[0].endswith("/s-workspace-bimfr/new_futsal-2-rfdetr-medium-t1")
+    assert args[0].endswith("/abc-dctfs/new_futsal-z76hb-1-rfdetr-small-t1")
     assert kwargs["params"]["confidence"] == 10
     assert "api_key" not in kwargs["params"]
     assert detector.session.headers["Authorization"] == "Bearer test-secret"

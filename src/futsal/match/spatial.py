@@ -51,14 +51,20 @@ class MovementEngine:
         step = float(np.linalg.norm(smoothed-previous[1]))
         state.update(time=time_s, anchor=anchor, raw=point, filtered=(smooth_time, smoothed))
         if dt <= 0 or step/dt > self.max_speed:
-            return empty
+            return dict(**empty, smooth_pitch_x_m=float(smoothed[0]), smooth_pitch_y_m=float(smoothed[1]))
         inst_speed = step/dt*3.6
         state['speed_hist'].append(inst_speed)
         speed = float(np.median(state['speed_hist']))
         total['observed_distance_m'] += step
         total['valid_duration_s'] += dt
         total['max_speed_kmh'] = max(total['max_speed_kmh'] or 0.0, speed)
-        return dict(speed_kmh=speed, distance_step_m=step, observed_distance_m=total['observed_distance_m'])
+        return dict(
+            speed_kmh=speed,
+            distance_step_m=step,
+            observed_distance_m=total['observed_distance_m'],
+            smooth_pitch_x_m=float(smoothed[0]),
+            smooth_pitch_y_m=float(smoothed[1]),
+        )
 
     def summary(self):
         return [{**row, 'observed_distance_m': row['observed_distance_m'] if row['valid_duration_s'] else None,

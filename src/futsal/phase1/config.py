@@ -12,14 +12,19 @@ from urllib.parse import urlsplit
 
 @dataclass(frozen=True)
 class DetectorConfig:
-    model_id: str = "s-workspace-bimfr/new_futsal-2-rfdetr-medium-t1"
+    model_id: str = "abc-dctfs/new_futsal-z76hb-1-rfdetr-small-t1"
     api_url: str = "https://serverless.roboflow.com"
     confidence: float = 0.10
     nms_iou: float = 0.70
     timeout_s: float = 45.0
     attempts: int = 3
     class_map: dict[str, str] = field(default_factory=lambda: {
-        "player": "player", "goalkeeper": "goalkeeper", "ball": "ball", "referee": "referee",
+        "player": "player",
+        "goalkeeper": "goalkeeper",
+        "ball": "ball",
+        "referee": "referee",
+        "number": "number",
+        "numbers": "number",
     })
 
     def __post_init__(self) -> None:
@@ -38,8 +43,8 @@ class DetectorConfig:
             raise ValueError("Invalid detector NMS or timeout")
         if not 1 <= self.attempts <= 5:
             raise ValueError("attempts must be between 1 and 5")
-        if not self.class_map or not set(self.class_map.values()) <= {"player", "goalkeeper", "referee", "ball"}:
-            raise ValueError("class_map values must be player, goalkeeper, referee, or ball")
+        if not self.class_map or not set(self.class_map.values()) <= {"player", "goalkeeper", "referee", "ball", "number"}:
+            raise ValueError("class_map values must be player, goalkeeper, referee, ball, or number")
 
 
 @dataclass(frozen=True)

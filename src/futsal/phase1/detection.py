@@ -81,6 +81,21 @@ def ball_detections(detections: sv.Detections, nms_iou: float = 0.5) -> sv.Detec
     return balls.with_nms(threshold=nms_iou, class_agnostic=True) if len(balls) else sv.Detections.empty()
 
 
+def number_detections(
+    detections: sv.Detections,
+    nms_iou: float = 0.5,
+    min_confidence: float = 0.20,
+) -> sv.Detections:
+    """Extract jersey-number box detections cleanly without interfering with player/ball NMS."""
+    if not len(detections):
+        return sv.Detections.empty()
+    mask = detections.data["role"] == "number"
+    if detections.confidence is not None:
+        mask = mask & (detections.confidence >= float(min_confidence))
+    nums = detections[mask]
+    return nums.with_nms(threshold=nms_iou, class_agnostic=True) if len(nums) else sv.Detections.empty()
+
+
 def resolve_sdk_model_id(model_id: str) -> str:
     """Normalize Roboflow serverless model IDs (e.g. workspace/project-2-rfdetr-medium-t1 -> project/2)."""
     slug = model_id.split("/", 1)[-1] if model_id.count("/") == 1 else model_id
@@ -239,6 +254,8 @@ class LocalYoloDetector:
                     mapped_name = "referee"
                 elif "ball" in raw_name:
                     mapped_name = "ball"
+                elif "number" in raw_name:
+                    mapped_name = "number"
                 else:
                     mapped_name = raw_name
                 x1, y1, x2, y2 = map(float, box)

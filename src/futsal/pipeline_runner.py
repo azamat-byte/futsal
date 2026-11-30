@@ -2,7 +2,7 @@
 
 Executes Phases 1 -> 2 -> 3 -> 4 -> 6 (Re-ID & OCR) -> 5 (Broadcast + Radar + Charts)
 using your fine-tuned Roboflow RF-DETR detection & 26-keypoint court models:
-- Detection : s-workspace-bimfr/new_futsal-2-rfdetr-medium-t1
+- Detection : abc-dctfs/new_futsal-z76hb-1-rfdetr-small-t1 (players, GKs, ball & jersey numbers)
 - Keypoints : s-workspace-bimfr/keypoints-ovj9c-11-rfdetr-keypoint-two-stage-t1
 
 Key optimizations:
@@ -61,8 +61,8 @@ def run_full_pipeline(
     skip_vlm_ocr: bool = False,
     use_siglip: bool = True,
     ocr_backend: str = "vlm",
-    vlm_model_id: str = "HuggingFaceTB/SmolVLM-500M-Instruct",
-    top_k_ocr: int = 8,
+    vlm_model_id: str | None = None,
+    top_k_ocr: int = 10,
     max_jersey_number: int = 99,
     force_reid: bool = False,
     gate_broadcast_scenes: bool = True,
@@ -85,11 +85,13 @@ def run_full_pipeline(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_device = device if device is not None else (0 if has_cuda else "cpu")
-    api_key = (api_key or os.environ.get("ROBOFLOW_API_KEY", "")).strip()
+    base_api_key = (api_key or os.environ.get("ROBOFLOW_API_KEY", "")).strip()
+    det_api_key = (os.environ.get("ROBOFLOW_DETECTION_API_KEY", "").strip() or base_api_key)
+    kp_api_key = (os.environ.get("ROBOFLOW_KEYPOINT_API_KEY", "").strip() or base_api_key)
     local_det_weights = Path("best.pt")
     local_kp_weights = Path("keypointsbest.pt")
 
-    if not api_key and not (local_det_weights.is_file() and local_kp_weights.is_file()):
+    if not det_api_key and not (local_det_weights.is_file() and local_kp_weights.is_file()):
         raise ValueError(
             "Set ROBOFLOW_API_KEY (recommended via Colab Secrets or .env) before running the pipeline."
         )
@@ -122,12 +124,12 @@ def run_full_pipeline(
 
     p1_config = Phase1Config(detector=DetectorConfig(model_id=detection_model_id))
 
-    # --- Phase 1: Player + Ball Detection (single pass!), ByteTrack & Team Clustering ---
+    # --- Phase 1: Player + Ball + Number Detection (single pass!), ByteTrack & Team Clustering ---
     if not (p1_dir / "tracks.csv").is_file() or not (p1_dir / "balls.csv").is_file():
-        LOG.info("=== Phase 1: Player & Ball Detection, Tracking, Team Clustering ===")
+        LOG.info("=== Phase 1: Player, Ball & Number Detection, Tracking, Team Clustering ===")
         shutil.rmtree(p1_dir, ignore_errors=True)
-        if api_key:
-            detector = RoboflowDetector(config=p1_config.detector, api_key=api_key)
+        if det_api_key:
+            detector = RoboflowDetector(config=p1_config.detector, api_key=det_api_key)
         else:
             detector = LocalYoloDetector(local_det_weights, config=p1_config.detector, device=resolved_device)
         try:
@@ -146,10 +148,10 @@ def run_full_pipeline(
     if not cal_file.is_file():
         LOG.info("=== Phase 2a: Automatic 26-Keypoint Court Calibration (stride=%d) ===", stride_keypoints)
         kp_model = RoboflowKeypointModel(
-            api_key=api_key,
+            api_key=kp_api_key,
             model_id=keypoint_model_id,
             keypoint_threshold=0.35,
-            weights_path=local_kp_weights if (not api_key and local_kp_weights.is_file()) else None,
+            weights_path=local_kp_weights if (not kp_api_key and local_kp_weights.is_file()) else None,
             device=resolved_device,
         )
         try:
@@ -194,7 +196,7 @@ def run_full_pipeline(
         if balls_csv.is_file():
             ball_det = CachedBallDetector(balls_csv)
         else:
-            ball_det = RoboflowDetector(config=p1_config.detector, api_key=api_key)
+            ball_det = RoboflowDetector(config=p1_config.detector, api_key=det_api_key)
 
         if pose_weights is not None and Path(pose_weights).is_file():
             pose_est = AnklePoseEstimator(pose_weights, device=resolved_device)
@@ -233,13 +235,23 @@ def run_full_pipeline(
                 tracks_df[stale_col] = None
         ocr = None
         vlm_device = "cuda" if has_cuda else "cpu"
+        resolved_vlm_model = vlm_model_id
+        if resolved_vlm_model is None:
+            if has_cuda:
+                try:
+                    import bitsandbytes  # noqa: F401
+                    resolved_vlm_model = "unsloth/Qwen2.5-VL-3B-Instruct-bnb-4bit"
+                except ImportError:
+                    resolved_vlm_model = "HuggingFaceTB/SmolVLM-500M-Instruct"
+            else:
+                resolved_vlm_model = "HuggingFaceTB/SmolVLM-500M-Instruct"
         if not skip_vlm_ocr:
             try:
                 if str(ocr_backend).lower() == "parseq":
                     ocr = ParseqJerseyOCR(device=vlm_device, max_jersey_number=max_jersey_number)
                 else:
                     ocr = VLMJerseyOCR(
-                        model_id=vlm_model_id,
+                        model_id=resolved_vlm_model,
                         device=vlm_device,
                         max_jersey_number=max_jersey_number,
                     )
@@ -257,6 +269,17 @@ def run_full_pipeline(
         bfilter = InPlayBoundaryFilter()
 
         by_frame = {int(f): g.to_dict("records") for f, g in tracks_df.groupby("frame_index")}
+        numbers_by_frame: dict[int, list[dict]] = {}
+        numbers_csv = p1_dir / "numbers.csv"
+        if numbers_csv.is_file():
+            nums_df = pd.read_csv(numbers_csv)
+            if not nums_df.empty:
+                numbers_by_frame = {int(f): g.to_dict("records") for f, g in nums_df.groupby("frame_index")}
+                LOG.info(
+                    "Loaded %d Stage-1 RF-DETR jersey number detections across %d frames from numbers.csv",
+                    len(nums_df),
+                    len(numbers_by_frame),
+                )
         enriched_rows = []
         cap = cv2.VideoCapture(str(video_path))
         if start_frame > 0:
@@ -271,7 +294,12 @@ def run_full_pipeline(
                 if not rows:
                     continue
                 rows = bfilter.filter_frame_rows(rows)
-                resolver.collect_frame(frame, rows, frame_index=f_idx)
+                resolver.collect_frame(
+                    frame,
+                    rows,
+                    frame_index=f_idx,
+                    number_boxes=numbers_by_frame.get(f_idx),
+                )
                 enriched_rows.extend(rows)
         finally:
             cap.release()
@@ -281,7 +309,7 @@ def run_full_pipeline(
             pd.DataFrame(enriched_rows).to_csv(tracks_csv, index=False)
             if ocr is not None:
                 ocr_marker.write_text(
-                    f"backend={ocr_backend} model={vlm_model_id} profiles={len(resolver.profiles)}\n",
+                    f"backend={ocr_backend} model={resolved_vlm_model} profiles={len(resolver.profiles)}\n",
                     encoding="utf-8",
                 )
             LOG.info(
@@ -289,6 +317,16 @@ def run_full_pipeline(
                 len(resolver.track_assignments),
                 len(resolver.profiles),
             )
+        # Release VLM / SigLIP GPU memory before Phase 5 rendering or subsequent pipeline runs
+        del ocr, embedder, resolver
+        import gc
+        gc.collect()
+        if has_cuda:
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     # --- Phase 5: Final H.264 Broadcast + Standalone Radar + SQLite + Tactical Charts ---
     final_video = output_dir / "broadcast_tactical.mp4"
@@ -354,8 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default=None, help="Inference device (e.g. 0 or cpu)")
     parser.add_argument("--skip-vlm-ocr", action="store_true", help="Skip jersey number OCR")
     parser.add_argument("--ocr-backend", choices=("vlm", "parseq"), default="vlm", help="Jersey OCR backend (default: vlm)")
-    parser.add_argument("--vlm-model", default="HuggingFaceTB/SmolVLM-500M-Instruct", help="Hugging Face VLM model ID for jersey OCR")
-    parser.add_argument("--top-k-ocr", type=int, default=8, help="Top-K sharpest non-occluded torso crops per track (default: 8)")
+    parser.add_argument("--vlm-model", default=None, help="Hugging Face VLM model ID for jersey OCR (auto-selects 4-bit Qwen2.5-VL on CUDA+bnb)")
+    parser.add_argument("--top-k-ocr", type=int, default=10, help="Top-K temporally spread unoccluded torso crops per track (default: 10)")
     parser.add_argument("--no-siglip", action="store_true", help="Use fast HSV visual Re-ID instead of pretrained SigLIP")
     parser.add_argument("--max-jersey-number", type=int, default=99, help="Max valid jersey number (e.g. 14 for FIFA Futsal)")
     parser.add_argument("--force-reid", action="store_true", help="Force re-running Phase 6 jersey OCR & Re-ID")

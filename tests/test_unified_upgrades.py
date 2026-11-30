@@ -28,6 +28,7 @@ from futsal.visuals import generate_all_charts
 
 def test_resolve_sdk_model_id_handles_user_rfdetr_models() -> None:
     assert resolve_sdk_model_id("s-workspace-bimfr/new_futsal-2-rfdetr-medium-t1") == "new_futsal/2"
+    assert resolve_sdk_model_id("abc-dctfs/new_futsal-z76hb-1-rfdetr-small-t1") == "new_futsal-z76hb/1"
     assert (
         resolve_sdk_model_id("s-workspace-bimfr/keypoints-ovj9c-11-rfdetr-keypoint-two-stage-t1")
         == "keypoints-ovj9c/11"
@@ -451,5 +452,80 @@ def test_shot_event_detector_rejects_stationary_ball() -> None:
     assert ev["team"] == "Team A"
     assert ev["jersey_number"] == 7
     assert ev["ball_speed_mps"] >= 3.0
+
+
+def test_number_class_parsing_and_ios_matching() -> None:
+    from futsal.phase1.config import DetectorConfig
+    from futsal.phase1.detection import ball_detections, number_detections, parse_predictions, person_detections
+    from futsal.reid_boundary import match_numbers_to_players_ios
+
+    payload = {
+        "predictions": [
+            {"class": "player", "class_id": 0, "x": 100, "y": 150, "width": 60, "height": 140, "confidence": 0.92},
+            {"class": "player", "class_id": 0, "x": 260, "y": 150, "width": 60, "height": 140, "confidence": 0.91},
+            {"class": "numbers", "class_id": 3, "x": 100, "y": 120, "width": 18, "height": 24, "confidence": 0.84},
+            {"class": "ball", "class_id": 2, "x": 180, "y": 210, "width": 16, "height": 16, "confidence": 0.78},
+        ]
+    }
+    dets = parse_predictions(payload, (360, 640, 3), DetectorConfig())
+    people = person_detections(dets, 0.7)
+    balls = ball_detections(dets)
+    nums = number_detections(dets, min_confidence=0.25)
+
+    assert len(people) == 2
+    assert len(balls) == 1
+    assert len(nums) == 1
+    assert nums.data["role"][0] == "number"
+
+    # Unambiguous IoS match links number box cleanly to player 0
+    matched = match_numbers_to_players_ios(
+        [(float(nums.xyxy[0][0]), float(nums.xyxy[0][1]), float(nums.xyxy[0][2]), float(nums.xyxy[0][3]), 0.84)],
+        people.xyxy.astype(np.float64),
+    )
+    assert list(matched.keys()) == [0]
+
+    # Ambiguous overlap (two players both containing >= 60% of the same number box) must be rejected
+    overlapping_players = np.array([[70.0, 80.0, 130.0, 220.0], [80.0, 80.0, 140.0, 220.0]], dtype=np.float64)
+    ambiguous = match_numbers_to_players_ios([(91.0, 108.0, 109.0, 132.0, 0.84)], overlapping_players)
+    assert ambiguous == {}
+
+
+def test_track_jersey_resolver_prioritizes_tight_number_boxes() -> None:
+    from futsal.reid_boundary import TrackJerseyResolver
+
+    # Build a synthetic frame where the torso is mostly dark (~25) EXCEPT a bright sharp number patch (~220)
+    frame = np.full((300, 400, 3), 20, dtype=np.uint8)
+    checker_torso = ((np.indices((140, 60)).sum(axis=0)) % 2).astype(np.uint8)
+    frame[80:220, 100:160] = (checker_torso * 30 + 10)[:, :, None]
+    checker_num = ((np.indices((26, 20)).sum(axis=0)) % 2).astype(np.uint8)
+    frame[105:131, 120:140] = (checker_num * 50 + 195)[:, :, None]
+
+    class _StrictTightOCR:
+        def read_number_with_confidence(self, crop: np.ndarray) -> tuple[int | None, float]:
+            # Tight padded number crop mean is ~90 vs whole torso mean ~45
+            if float(crop.mean()) > 70.0:
+                return 13, 0.92
+            return None, 0.15
+
+    resolver = TrackJerseyResolver(
+        ocr=_StrictTightOCR(),
+        top_k=4,
+        min_frame_gap=4,
+        min_votes=2,
+        use_clahe=False,
+        query_shorts_fallback=False,
+    )
+    rows = [
+        {"frame_index": 0, "segment_id": 0, "track_id": 1, "team": "team_a", "role": "player", "x1": 100, "y1": 80, "x2": 160, "y2": 220},
+    ]
+    nboxes = [{"x1": 120.0, "y1": 105.0, "x2": 140.0, "y2": 131.0, "confidence": 0.85}]
+    for fi in (0, 5, 10):
+        rows[0]["frame_index"] = fi
+        resolver.collect_frame(frame, rows, fi, number_boxes=nboxes)
+
+    assigned = resolver.resolve()
+    assert (0, 1) in assigned
+    assert assigned[(0, 1)][1] == 13
+    assert (0, 1) in resolver.number_box_resolved_tracks
 
 

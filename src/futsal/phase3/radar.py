@@ -24,9 +24,11 @@ class SpatialRadar(PitchRadar):
         units: str = "assumed_m",
         voronoi_alpha: float = 0.25,
         hull_alpha: float = 0.20,
+        team_names: dict[str, str] | None = None,
     ) -> np.ndarray:
         canvas = self.render(observations=(), status=status, units=units)
         spatial = spatial or {}
+        names = {"team_a": "A", "team_b": "B", **(team_names or {})}
 
         # 1. Draw pitch-clipped Voronoi cells (Pitch Control)
         cells = spatial.get("cells", [])
@@ -58,7 +60,7 @@ class SpatialRadar(PitchRadar):
                     cv2.line(canvas, p1, p2, color, 2, cv2.LINE_AA)
             cv2.addWeighted(hull_overlay, hull_alpha, canvas, 1.0 - hull_alpha, 0, canvas)
 
-        # 3. Draw player dots and IDs on top of tactical layers
+        # 3. Draw player dots and IDs on top of tactical layers (using smoothed pitch coords when available)
         for row in observations:
             if not row.get("position_valid", False):
                 continue
@@ -68,14 +70,16 @@ class SpatialRadar(PitchRadar):
                 else (role if role in {"goalkeeper", "referee"} else team)
             )
             color = COLORS.get(group, COLORS["unknown"])
-            p = self.point(row["pitch_x_m"], row["pitch_y_m"])
+            rx = row.get("smooth_pitch_x_m") if row.get("smooth_pitch_x_m") is not None else row["pitch_x_m"]
+            ry = row.get("smooth_pitch_y_m") if row.get("smooth_pitch_y_m") is not None else row["pitch_y_m"]
+            p = self.point(float(rx), float(ry))
             cv2.circle(canvas, p, 5, (15, 20, 20), -1, cv2.LINE_AA)
             cv2.circle(canvas, p, 4, color, -1, cv2.LINE_AA)
             raw_j = row.get("jersey_number")
             disp_id = (
-                str(int(float(raw_j)))
+                f"#{int(float(raw_j))}"
                 if raw_j not in ("", None) and not (isinstance(raw_j, float) and np.isnan(raw_j))
-                else str(row["track_id"])
+                else f"ID{row['track_id']}"
             )
             cv2.putText(
                 canvas,
@@ -92,11 +96,14 @@ class SpatialRadar(PitchRadar):
         ctrl_a = spatial.get("team_a_control_pct")
         if ctrl_a is not None:
             ctrl_b = 100.0 - ctrl_a
-            badge = f"Control A: {ctrl_a:.1f}% | B: {ctrl_b:.1f}%"
+            ta = names.get("team_a", "A")
+            tb = names.get("team_b", "B")
+            badge = f"Control {ta}: {ctrl_a:.1f}% | {tb}: {ctrl_b:.1f}%"
+            (tw, _), _ = cv2.getTextSize(badge, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
             cv2.putText(
                 canvas,
                 badge,
-                (canvas.shape[1] - 245, 19),
+                (max(12, canvas.shape[1] - tw - 12), 19),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.42,
                 (235, 235, 235),

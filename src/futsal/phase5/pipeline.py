@@ -347,7 +347,13 @@ class Phase5Pipeline:
                     })
 
                     cal_status = enriched[0]["calibration_status"] if enriched else "no_observations"
-                    radar_img = radar.render_spatial(enriched, tactical, status=cal_status, units=units)
+                    radar_img = radar.render_spatial(
+                        enriched,
+                        tactical,
+                        status=cal_status,
+                        units=units,
+                        team_names=self.compositor.team_names,
+                    )
                     if ball_pitch is not None:
                         bp = radar.point(ball_pitch[0], ball_pitch[1])
                         cv2.circle(radar_img, bp, 5, (0, 215, 255), -1, cv2.LINE_AA)

@@ -13,7 +13,7 @@ from futsal.roboflow_keypoints import COURT_26_POINTS, DEFAULT_DETECTION_MODEL_I
 
 
 def test_roboflow_keypoint_model_defaults_and_auto_anchor(monkeypatch):
-    assert DEFAULT_DETECTION_MODEL_ID == "s-workspace-bimfr/new_futsal-2-rfdetr-medium-t1"
+    assert DEFAULT_DETECTION_MODEL_ID == "abc-dctfs/new_futsal-z76hb-1-rfdetr-small-t1"
     assert DEFAULT_KEYPOINT_MODEL_ID == "s-workspace-bimfr/keypoints-ovj9c-11-rfdetr-keypoint-two-stage-t1"
 
     kp_model = RoboflowKeypointModel(api_key="test-secret")

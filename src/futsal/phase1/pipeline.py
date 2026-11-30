@@ -15,7 +15,7 @@ import pandas as pd
 from futsal.broadcast_scene import BroadcastSceneManager
 from .annotations import TrackingAnnotator
 from .config import Phase1Config
-from .detection import Detector, ball_detections, person_detections
+from .detection import Detector, ball_detections, number_detections, person_detections
 from .teams import JerseyColorExtractor, TeamClassifier, TemporalTeamAssigner, calibration_montage
 from .tracking import PersonTracker, SceneCutDetector
 from .video import VideoInfo, VideoReader, VideoWriter
@@ -25,6 +25,7 @@ TRACK_COLUMNS = ["frame_index", "timestamp_s", "segment_id", "track_id", "role",
                  "team_vote_fraction", "detection_confidence", "x1", "y1", "x2", "y2",
                  "foot_x_px", "foot_y_px"]
 BALL_COLUMNS = ["frame_index", "timestamp_s", "confidence", "x1", "y1", "x2", "y2"]
+NUMBER_COLUMNS = ["frame_index", "timestamp_s", "confidence", "x1", "y1", "x2", "y2"]
 
 
 def write_json(path: Path, payload: dict) -> None:
@@ -157,13 +158,16 @@ class Phase1Pipeline:
         manual_cuts = set(cut_frames)
         pending: list[dict] = []
         pending_balls: list[dict] = []
-        total = ball_total = processed = 0
+        pending_numbers: list[dict] = []
+        total = ball_total = number_total = processed = 0
         tactical_frames = paused_frames = detector_skipped_frames = 0
         csv_path = output / "tracks.csv"
         balls_csv_path = output / "balls.csv"
+        numbers_csv_path = output / "numbers.csv"
         scenes_path = output / "scenes.jsonl"
         pd.DataFrame(columns=TRACK_COLUMNS).to_csv(csv_path, index=False)
         pd.DataFrame(columns=BALL_COLUMNS).to_csv(balls_csv_path, index=False)
+        pd.DataFrame(columns=NUMBER_COLUMNS).to_csv(numbers_csv_path, index=False)
         with ExitStack() as stack:
             reader = stack.enter_context(VideoReader(video))
             writer = stack.enter_context(VideoWriter(output / "annotated.mp4", info)) if render_video else None
@@ -264,6 +268,16 @@ class Phase1Pipeline:
                         x1=bx1, y1=by1, x2=bx2, y2=by2,
                     ))
                 ball_total += len(balls)
+                numbers = number_detections(raw_dets)
+                for n_i in range(len(numbers)):
+                    nx1, ny1, nx2, ny2 = map(float, numbers.xyxy[n_i])
+                    pending_numbers.append(dict(
+                        frame_index=index,
+                        timestamp_s=index / info.fps,
+                        confidence=float(numbers.confidence[n_i]),
+                        x1=nx1, y1=ny1, x2=nx2, y2=ny2,
+                    ))
+                number_total += len(numbers)
                 tracks = tracker.update(people)  # Empty frames still advance ByteTrack's clock.
                 assigner.prune(index)
                 teams: list[str] = []
@@ -299,10 +313,15 @@ class Phase1Pipeline:
                         balls_csv_path, mode="a", header=False, index=False
                     )
                     pending_balls.clear()
+                if len(pending_numbers) >= 1000:
+                    pd.DataFrame(pending_numbers, columns=NUMBER_COLUMNS).to_csv(
+                        numbers_csv_path, mode="a", header=False, index=False
+                    )
+                    pending_numbers.clear()
                 if processed % 100 == 0:
                     LOG.info(
-                        "Processed %d frames; %d person obs; %d ball obs; %d paused",
-                        processed, total, ball_total, paused_frames,
+                        "Processed %d frames; %d person obs; %d ball obs; %d number obs; %d paused",
+                        processed, total, ball_total, number_total, paused_frames,
                     )
         if not processed:
             raise ValueError("No frames were decoded in the selected segment")
@@ -311,6 +330,10 @@ class Phase1Pipeline:
         if pending_balls:
             pd.DataFrame(pending_balls, columns=BALL_COLUMNS).to_csv(
                 balls_csv_path, mode="a", header=False, index=False
+            )
+        if pending_numbers:
+            pd.DataFrame(pending_numbers, columns=NUMBER_COLUMNS).to_csv(
+                numbers_csv_path, mode="a", header=False, index=False
             )
         if render_video:
             # Reopen the completed output to detect common codec/disk failures.
@@ -323,5 +346,6 @@ class Phase1Pipeline:
             "tactical_frames": tactical_frames,
             "paused_frames": paused_frames,
             "detector_skipped_frames": detector_skipped_frames,
+            "number_observations": number_total,
         }
         return processed, total, tracker.segment_id + 1, ball_total, scene_stats
