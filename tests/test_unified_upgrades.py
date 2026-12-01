@@ -253,17 +253,31 @@ def test_end_to_end_cached_balls_no_intermediate_videos_and_charts(tmp_path: Pat
 
 
 def test_flagship_colab_notebook_is_valid_and_has_no_hardcoded_secret() -> None:
+    import ast
     import re
+    from futsal.roboflow_keypoints import DEFAULT_DETECTION_MODEL_ID, DEFAULT_KEYPOINT_MODEL_ID
 
     nb_path = Path("notebooks/futsal_colab.ipynb")
     assert nb_path.is_file()
     raw = nb_path.read_text(encoding="utf-8")
-    assert re.search(r'ROBOFLOW_API_KEY["\']\s*\]?\s*=\s*["\'][A-Za-z0-9_-]{12,}["\']', raw) is None
+    assert re.search(r'ROBOFLOW_(?:KEYPOINT_|DETECTION_)?API_KEY["\']\s*\]?\s*=\s*["\'][A-Za-z0-9_-]{12,}["\']', raw) is None
     nb = json.loads(raw)
     assert nb["nbformat"] == 4
     assert len(nb["cells"]) >= 10
-    assert "s-workspace-bimfr/new_futsal-2-rfdetr-medium-t1" in raw
-    assert "s-workspace-bimfr/keypoints-ovj9c-11-rfdetr-keypoint-two-stage-t1" in raw
+    assert DEFAULT_DETECTION_MODEL_ID in raw
+    assert DEFAULT_KEYPOINT_MODEL_ID in raw
+    assert "ROBOFLOW_KEYPOINT_API_KEY" in raw
+    for idx, cell in enumerate(nb["cells"]):
+        if cell["cell_type"] == "code":
+            code = "".join(
+                (
+                    line
+                    if not line.lstrip().startswith(("!", "%"))
+                    else f"{line[: len(line) - len(line.lstrip())]}pass\n"
+                )
+                for line in cell["source"]
+            )
+            ast.parse(code, filename=f"futsal_colab_cell_{idx}")
 
 
 def test_phase1_broadcast_scene_gating_skips_detection_during_closeup_and_resumes(tmp_path: Path) -> None:

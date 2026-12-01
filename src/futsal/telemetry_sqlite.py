@@ -54,7 +54,11 @@ class TelemetrySQLiteStreamer:
 
     def _init_schema(self) -> None:
         cur = self.conn.cursor()
-        cur.execute("PRAGMA journal_mode=WAL;")
+        try:
+            cur.execute("PRAGMA journal_mode=WAL;")
+        except sqlite3.OperationalError:
+            # Network/FUSE mounts such as Google Drive in Colab do not always support WAL mmap locks.
+            cur.execute("PRAGMA journal_mode=DELETE;")
         cur.execute("PRAGMA synchronous=NORMAL;")
         cur.execute(
             """

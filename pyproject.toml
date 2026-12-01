@@ -27,6 +27,7 @@ colab = [
   "inference-gpu[rfdetr]",
   "transformers>=4.49",
   "accelerate>=0.30",
+  "bitsandbytes>=0.43",
   "sentencepiece>=0.2",
   "protobuf>=4.25",
   "ipywidgets>=8",
